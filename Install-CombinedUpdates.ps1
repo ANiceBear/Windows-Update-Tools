@@ -16,10 +16,11 @@
     Windows Update and Office Click-to-Run run in isolated PowerShell background jobs.
     Windows uses the configured source and selected mode, and honors reboot boundaries.
     Office respects channel/source/target policy; an open Office app may defer completion.
-    On AC power only, the active plan is configured to never automatically sleep or hibernate,
-    and closing the lid is configured to do nothing. Select High Performance on AC-powered
-    systems without a battery, otherwise set AC Best Performance or AC processor performance.
-    Battery settings and the system-wide hibernation feature are left unchanged.
+    Before the audit (except ScanOnly), export the original active plan and inventory all installed
+    power plans. Activate a temporary clone: AC sleep/hibernate Never, lid close Do nothing, AC high
+    processor performance. Use High Performance template only on battery-free AC systems when available;
+    otherwise preserve original DC settings. Restore original plan and remove clone before final reboot prompt.
+    Existing plans and global hibernation capability are not edited.
     After patch attempts, schedules one non-forced restart at 20:00:30 local or at least 30 seconds
     later if it is already after 20:00:30. If that would cross midnight, schedules the next evening.
     Reboot is scheduled only with affirmative Windows restart evidence AND explicit administrator approval.
@@ -49,7 +50,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.7. Test on a representative workstation before fleet deployment.
+    Version 2.0.8. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -69,8 +70,10 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.7'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.8'; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
+    PowerSnapshotFile=$null; PowerBackupFile=$null; OriginalPowerScheme=$null; TemporaryPowerScheme=$null
+    PowerRestoration='NotNeeded'; PowerRestoredLocal=$null
     Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
     RebootEvidence=@(); RebootCheckErrors=@(); WindowsUpdateRequestedRestart=$false; RebootBootMarker=$null
     LogFile=$logPath; JsonFile=$jsonPath; CompletedLocal=$null; RebootDecisionLocal=$null; PriorRebootTaskCancelled=$false
@@ -82,6 +85,7 @@ $owned=$false
 $maintenanceFinalized=$false
 $priorTaskClear=$false
 $stagingDirectory=$null
+$script:maintenancePowerSnapshot=$null
 $script:dependencyPaths=@{}
 $script:TimedChoiceTimedOut=$false
 $script:ExplicitScriptDirectory=$PSBoundParameters.ContainsKey('ScriptDirectory')
@@ -340,103 +344,141 @@ function Invoke-OptionalSignOut {
         else{Write-RunLine 'A user session remains or a new user logged on. Office still runs non-forced.' WARN}
     }catch{Write-RunLine 'Post-signout session verification unavailable.' WARN}
 }
-function Set-ACPerformancePreference {
-    param([string]$Scheme)
-    $powercfg="$env:SystemRoot\System32\powercfg.exe"
+function Invoke-MaintenancePowerCfg {
+    param([string[]]$Arguments)
+    $ErrorActionPreference='Continue'
+    $out=& "$env:SystemRoot\System32\powercfg.exe" @Arguments 2>&1
+    $code=$LASTEXITCODE
+    [pscustomobject]@{ExitCode=$code;Text=(@($out|ForEach-Object{[string]$_}) -join [Environment]::NewLine)}
+}
+function Get-MaintenanceActiveScheme {
+    $r=Invoke-MaintenancePowerCfg -Arguments @('/getactivescheme')
+    $id=[regex]::Match($r.Text,'(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b').Value
+    if($r.ExitCode -ne 0 -or -not $id){throw "Cannot identify active power scheme: $($r.Text)"}
+    return $id.ToLowerInvariant()
+}
+function Set-MaintenanceACPower {
+    Write-RunLine 'POWER SNAPSHOT: Capturing original power settings before changing anything.'
+    $original=Get-MaintenanceActiveScheme
+    $list=Invoke-MaintenancePowerCfg -Arguments @('/list')
+    if($list.ExitCode -ne 0){throw "Power plan enumeration failed: $($list.Text)"}
+    $ids=@([regex]::Matches($list.Text,'(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b')|ForEach-Object{$_.Value.ToLowerInvariant()}|Sort-Object -Unique)
+    if($original -notin $ids){throw 'Active scheme absent from plan inventory.'}
+    $inventory=@()
+    foreach($id in $ids){
+        $query=Invoke-MaintenancePowerCfg -Arguments @('/qh',$id)
+        if($query.ExitCode -ne 0){throw "Cannot capture power plan settings for $id : $($query.Text)"}
+        $inventory+=[pscustomobject]@{Scheme=$id;Settings=$query.Text}
+    }
+    $sleep=Invoke-MaintenancePowerCfg -Arguments @('/a')
+    $requests=Invoke-MaintenancePowerCfg -Arguments @('/requests')
+    $source=$original
     $high='8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
     try{
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         $status=[System.Windows.Forms.SystemInformation]::PowerStatus
         $noBattery=($status.BatteryChargeStatus -ne [System.Windows.Forms.BatteryChargeStatus]::Unknown -and ($status.BatteryChargeStatus -band [System.Windows.Forms.BatteryChargeStatus]::NoSystemBattery))
-        if($noBattery -and $status.PowerLineStatus -eq [System.Windows.Forms.PowerLineStatus]::Online){
-            $list=& $powercfg /list 2>&1
-            $listCode=$LASTEXITCODE
-            if($listCode -eq 0 -and ($list -join ' ') -match [regex]::Escape($high)){
-                $out=& $powercfg /setactive $high 2>&1
-                $code=$LASTEXITCODE
-                foreach($line in $out){Write-RunLine ([string]$line)}
-                $state.PowerChanges+= [pscustomobject]@{Setting='High Performance power plan (no system battery)';Scheme=$high;PowerSource='AC';ExitCode=$code}
-                if($code -eq 0){Write-RunLine 'High Performance power plan activated on AC-powered system without a battery.' OK;return $high}
-                Write-RunLine "High Performance plan could not be activated (exit $code); using AC-only performance preference instead." WARN
-            }else{Write-RunLine 'High Performance plan not exposed; using AC-only performance preference instead.' WARN}
-        }
-    }catch{Write-RunLine ("Power-source inventory unavailable; preserving active plan: "+$_.Exception.Message) WARN}
-    # A full plan switch on a laptop would replace its DC settings.
-    try{
-        if(-not ('UpdateTools.ACPowerMode' -as [type])){
-            Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-namespace UpdateTools {
-    public static class ACPowerMode {
-        [DllImport("powrprof.dll", ExactSpelling=true)]
-        public static extern uint PowerSetUserConfiguredACPowerMode(ref Guid mode);
+        if($noBattery -and $status.PowerLineStatus -eq [System.Windows.Forms.PowerLineStatus]::Online -and $high -in $ids){$source=$high}
+        if($status.PowerLineStatus -ne [System.Windows.Forms.PowerLineStatus]::Online){Write-RunLine 'AC power not confirmed. Battery settings remain unchanged; connect AC for maintenance.' WARN}
+    }catch{Write-RunLine ('Power source unavailable; cloning original plan: '+$_.Exception.Message) WARN}
+    $temporary=[guid]::NewGuid().ToString()
+    $snapshotPath=Join-Path $logDir "PowerSnapshot-$stamp.json"
+    $backupPath=Join-Path $logDir "PowerSnapshot-$stamp.pow"
+    $export=Invoke-MaintenancePowerCfg -Arguments @('/export',$backupPath,$original)
+    if($export.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $backupPath -PathType Leaf) -or (Get-Item -LiteralPath $backupPath -ErrorAction Stop).Length -le 0){throw "Original plan export failed. No plan changed: $($export.Text)"}
+    $snapshot=[pscustomobject][ordered]@{
+        Computer=$env:COMPUTERNAME;CapturedLocal=(Get-Date).ToString('o')
+        OriginalScheme=$original;TemporaryScheme=$temporary;TemplateScheme=$source
+        OriginalPlanBackup=$backupPath;PowerPlanList=$list.Text;AllPlanSettings=$inventory
+        AvailableSleepStates=$sleep.Text;SleepStateQueryExitCode=$sleep.ExitCode
+        InitialPowerRequests=$requests.Text;PowerRequestsQueryExitCode=$requests.ExitCode
+        RecoveryInstructions=@("Run elevated: powercfg /setactive $original",
+            ('If original plan is missing, first run: powercfg /import "{0}" {1}' -f $backupPath,$original),
+            "After verifying original plan active: powercfg /delete $temporary")
     }
-}
-'@ -ErrorAction Stop
-        }
-        $mode=[guid]'ded574b5-45a0-4f42-8737-46345c09c238'
-        $code=[UpdateTools.ACPowerMode]::PowerSetUserConfiguredACPowerMode([ref]$mode)
-        $state.PowerChanges+= [pscustomobject]@{Setting='AC Best Performance power mode';Scheme=$Scheme;PowerSource='AC';ExitCode=$code}
-        if($code -eq 0){Write-RunLine 'AC Best Performance power mode configured; DC mode unchanged.' OK;return $Scheme}
-        Write-RunLine "AC Best Performance power mode unavailable (code $code); using AC processor settings." WARN
-    }catch{Write-RunLine ("AC performance mode unavailable; using AC processor settings: "+$_.Exception.Message) WARN}
-    $processor='54533251-82be-4824-96c1-47b60b740d00'
-    foreach($setting in @(
-        @{Label='AC minimum processor performance (100%)';Guid='893dee8e-2bef-41e0-89c6-b55d0929964c'},
-        @{Label='AC maximum processor performance (100%)';Guid='bc5038f7-23e0-4960-96da-33abaf5935ec'}
-    )){
-        $out=& $powercfg /setacvalueindex $Scheme $processor $setting.Guid 100 2>&1
-        $code=$LASTEXITCODE
-        foreach($line in $out){Write-RunLine ([string]$line)}
-        $state.PowerChanges+= [pscustomobject]@{Setting=$setting.Label;Scheme=$Scheme;PowerSource='AC';Value=100;ExitCode=$code}
-        if($code -eq 0){Write-RunLine "$($setting.Label): command succeeded." OK}
-        else{Add-RunError "$($setting.Label): powercfg returned $code."}
-    }
-    return $Scheme
-}
-
-function Set-MaintenanceACPower {
-    Write-RunLine 'ADVISORY: Configuring the active power plan to remain awake while plugged in. AC sleep and hibernate timeouts will be set to Never, and AC lid-close action to Do nothing. Battery settings and the hibernation feature will not be changed. These AC settings persist.' WARN
-    $powercfg="$env:SystemRoot\System32\powercfg.exe"
-    # Resolve the active scheme once; do not depend on localized output labels.
-    $activeOutput=& $powercfg /getactivescheme 2>&1
-    $activeCode=$LASTEXITCODE
-    foreach($line in $activeOutput){Write-RunLine ([string]$line)}
-    $scheme=[regex]::Match(($activeOutput -join ' '),'(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b').Value
-    if($activeCode -ne 0 -or -not $scheme){throw "Cannot identify the active power scheme (powercfg exit $activeCode). No power settings changed."}
-    $scheme=Set-ACPerformancePreference $scheme
-    # Explicit power setting GUIDs; /setacvalueindex only changes AC settings.
+    $snapshot | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $snapshotPath -Encoding UTF8 -ErrorAction Stop
+    $check=Get-Content -LiteralPath $snapshotPath -Raw -ErrorAction Stop|ConvertFrom-Json -ErrorAction Stop
+    if($check.OriginalScheme -ne $original -or $check.TemporaryScheme -ne $temporary){throw 'Power snapshot verification failed. No plan changed.'}
+    $script:maintenancePowerSnapshot=$snapshot
+    $state.PowerSnapshotFile=$snapshotPath;$state.PowerBackupFile=$backupPath
+    $state.OriginalPowerScheme=$original;$state.TemporaryPowerScheme=$temporary
+    $state.PowerRestoration='Pending'
+    Write-RunLine ("Power snapshot saved: "+$snapshotPath) OK
+    Write-RunLine ("Original plan export: "+$backupPath) OK
+    Save-CombinedReport
+    if((Get-MaintenanceActiveScheme) -ne $original){throw 'Active plan changed during snapshot; not applying temporary settings.'}
+    $duplicate=Invoke-MaintenancePowerCfg -Arguments @('/duplicatescheme',$source,$temporary)
+    if($duplicate.ExitCode -ne 0){throw "Temporary plan creation failed: $($duplicate.Text)"}
+    $rename=Invoke-MaintenancePowerCfg -Arguments @('/changename',$temporary,'Temporary Update Maintenance')
+    if($rename.ExitCode -ne 0){Write-RunLine ("Could not name temporary scheme: "+$rename.Text) WARN}
     $sleepSubgroup='238c9fa8-0aad-41ed-83f4-97be242c8f20'
     $buttonsSubgroup='4f971e89-eebd-4455-a8de-9e59040e7347'
-    foreach($operation in @(
-        @{Label='AC sleep timeout (Never)';Subgroup=$sleepSubgroup;Setting='29f6c1db-86da-48c5-9fdb-f2b67b1f44da'},
-        @{Label='AC hibernate timeout (Never)';Subgroup=$sleepSubgroup;Setting='9d7815a6-7ee4-497e-8888-515a05f02364'},
-        @{Label='AC lid-close action (Do nothing)';Subgroup=$buttonsSubgroup;Setting='5ca83367-6e45-459f-a27b-476b1d01c936'}
+    $processor='54533251-82be-4824-96c1-47b60b740d00'
+    foreach($setting in @(
+        @{Label='AC sleep timeout (Never)';Subgroup=$sleepSubgroup;Setting='29f6c1db-86da-48c5-9fdb-f2b67b1f44da';Value=0},
+        @{Label='AC hibernate timeout (Never)';Subgroup=$sleepSubgroup;Setting='9d7815a6-7ee4-497e-8888-515a05f02364';Value=0},
+        @{Label='AC lid-close action (Do nothing)';Subgroup=$buttonsSubgroup;Setting='5ca83367-6e45-459f-a27b-476b1d01c936';Value=0},
+        @{Label='AC maximum processor performance (100%)';Subgroup=$processor;Setting='bc5038f7-23e0-4960-96da-33abaf5935ec';Value=100},
+        @{Label='AC minimum processor performance (100%)';Subgroup=$processor;Setting='893dee8e-2bef-41e0-89c6-b55d0929964c';Value=100},
+        @{Label='AC energy performance preference (Performance)';Subgroup=$processor;Setting='PERFEPP';Value=0},
+        @{Label='AC energy performance preference class 1 (Performance)';Subgroup=$processor;Setting='PERFEPP1';Value=0}
     )){
-        $out=& $powercfg /setacvalueindex $scheme $operation.Subgroup $operation.Setting 0 2>&1
-        $code=$LASTEXITCODE
-        foreach($line in $out){Write-RunLine ([string]$line)}
-        $state.PowerChanges+= [pscustomobject]@{Setting=$operation.Label;Scheme=$scheme;PowerSource='AC';Value=0;ExitCode=$code}
-        if($code -eq 0){Write-RunLine "$($operation.Label): command succeeded." OK}
-        else{Add-RunError "$($operation.Label): powercfg returned $code."}
+        $r=Invoke-MaintenancePowerCfg -Arguments @('/setacvalueindex',$temporary,$setting.Subgroup,$setting.Setting,[string]$setting.Value)
+        $state.PowerChanges+=[pscustomobject]@{Setting=$setting.Label;Scheme=$temporary;PowerSource='AC';Value=$setting.Value;ExitCode=$r.ExitCode}
+        if($r.ExitCode -eq 0){Write-RunLine "$($setting.Label): configured." OK}
+        else{Write-RunLine "$($setting.Label): unsupported or failed (exit $($r.ExitCode)): $($r.Text)" WARN}
     }
-    # Apply changes to the same scheme, unless another process selected a different plan meanwhile.
-    $currentOutput=& $powercfg /getactivescheme 2>&1
-    $currentCode=$LASTEXITCODE
-    $currentScheme=[regex]::Match(($currentOutput -join ' '),'(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b').Value
-    if($currentCode -ne 0 -or $currentScheme -ne $scheme){
-        Add-RunError 'Active power scheme changed or could not be verified; saved AC settings were not explicitly reapplied.'
-    }else{
-        $out=& $powercfg /setactive $scheme 2>&1
-        $code=$LASTEXITCODE
-        foreach($line in $out){Write-RunLine ([string]$line)}
-        $state.PowerChanges+= [pscustomobject]@{Setting='Apply active power scheme';Scheme=$scheme;PowerSource='AC';ExitCode=$code}
-        if($code -eq 0){Write-RunLine 'Active power scheme reapplied.' OK}
-        else{Add-RunError "Could not reapply active power scheme: powercfg returned $code."}
+    if((Get-MaintenanceActiveScheme) -ne $original){throw 'Active plan changed during setup; not replacing the new selection.'}
+    $activate=Invoke-MaintenancePowerCfg -Arguments @('/setactive',$temporary)
+    if($activate.ExitCode -ne 0 -or (Get-MaintenanceActiveScheme) -ne $temporary){throw "Could not activate temporary plan: $($activate.Text)"}
+    $state.PowerRestoration='TemporaryPlanActive'
+    Write-RunLine 'Temporary AC maintenance power plan active. Existing plans not modified; original DC settings preserved on battery-capable systems.' OK
+    Write-RunLine 'Keep PC plugged in. Policy, firmware, Modern Standby, manual power actions and network outages can still interrupt updates.' WARN
+    Save-CombinedReport
+}
+function Restore-MaintenancePower {
+    if(-not $script:maintenancePowerSnapshot){return}
+    $trusted=$script:maintenancePowerSnapshot
+    try{
+        $saved=Get-Content -LiteralPath $state.PowerSnapshotFile -Raw -ErrorAction Stop|ConvertFrom-Json -ErrorAction Stop
+        if($saved.Computer -ne $env:COMPUTERNAME -or $saved.OriginalScheme -ne $trusted.OriginalScheme -or $saved.TemporaryScheme -ne $trusted.TemporaryScheme -or $saved.OriginalPlanBackup -ne $trusted.OriginalPlanBackup){throw 'Saved snapshot does not match original record.'}
+    }catch{
+        Write-RunLine ("Snapshot could not be verified; using original in-memory record: "+$_.Exception.Message) WARN
+        $saved=$trusted
     }
-    Write-RunLine 'Battery sleep, hibernate and lid-close settings are unchanged. The Hibernate feature and Fast Startup are not enabled or disabled by this script.' OK
-    Write-RunLine 'Keep the PC plugged in for maintenance. Group Policy, Modern Standby, firmware, battery protection and manual sleep or hibernation can still interrupt maintenance.' WARN
+    $original=[string]$saved.OriginalScheme
+    $temporary=[string]$saved.TemporaryScheme
+    $current=Get-MaintenanceActiveScheme
+    if($current -eq $temporary){
+        $list=Invoke-MaintenancePowerCfg -Arguments @('/list')
+        if($list.ExitCode -ne 0){throw "Cannot verify original plan availability: $($list.Text)"}
+        if($list.Text -notmatch [regex]::Escape($original)){
+            if(-not (Test-Path -LiteralPath $saved.OriginalPlanBackup -PathType Leaf)){throw 'Original plan and export are missing.'}
+            $import=Invoke-MaintenancePowerCfg -Arguments @('/import',$saved.OriginalPlanBackup,$original)
+            if($import.ExitCode -ne 0){throw "Original plan import failed: $($import.Text)"}
+        }
+        $restore=Invoke-MaintenancePowerCfg -Arguments @('/setactive',$original)
+        if($restore.ExitCode -ne 0 -or (Get-MaintenanceActiveScheme) -ne $original){throw "Original power plan restoration failed: $($restore.Text)"}
+        Write-RunLine ("Original power plan restored: "+$original) OK
+    }elseif($current -eq $original){Write-RunLine 'Original power plan is already active.' OK}
+    else{
+        Write-RunLine ("A different plan became active during maintenance ($current); preserving newer selection. Original plan was not modified.") WARN
+        $state.PowerRestoration='ExternalPlanPreserved'
+    }
+    $list=Invoke-MaintenancePowerCfg -Arguments @('/list')
+    if($list.ExitCode -ne 0){throw "Cannot verify temporary scheme cleanup: $($list.Text)"}
+    if($list.Text -match [regex]::Escape($temporary)){
+        if((Get-MaintenanceActiveScheme) -eq $temporary){throw 'Temporary plan remains active; refusing deletion.'}
+        $delete=Invoke-MaintenancePowerCfg -Arguments @('/delete',$temporary)
+        if($delete.ExitCode -ne 0){throw "Temporary plan deletion failed: $($delete.Text)"}
+        $verify=Invoke-MaintenancePowerCfg -Arguments @('/list')
+        if($verify.ExitCode -ne 0 -or $verify.Text -match [regex]::Escape($temporary)){throw 'Unable to verify temporary plan removal.'}
+        Write-RunLine 'Temporary maintenance power plan removed.' OK
+    }
+    if($state.PowerRestoration -ne 'ExternalPlanPreserved'){$state.PowerRestoration='Restored'}
+    $state.PowerRestoredLocal=(Get-Date).ToString('o')
+    Write-RunLine ("Power configuration final status: "+$state.PowerRestoration) OK
+    Write-RunLine ("Original snapshot retained: "+$state.PowerSnapshotFile)
 }
 
 function Get-RestartEvidence {
@@ -655,6 +697,8 @@ function Show-CombinedSummary {
     }elseif($state.UpdateApproved){Write-RunLine 'Office: result unavailable.' WARN}
     Write-RunLine ("Windows mode: "+$state.WindowsMode)
     Write-RunLine ("Signout: "+$state.SignOut)
+    Write-RunLine ("Power restoration: "+$state.PowerRestoration)
+    if($state.PowerSnapshotFile){Write-RunLine ("Power snapshot: "+$state.PowerSnapshotFile)}
     Write-RunLine ("Restart: {0} {1}" -f $state.Reboot,$state.RebootAtLocal)
     foreach($err in $state.Errors){Write-RunLine ("Workflow issue: "+$err) ERROR}
     Write-RunLine ("Logs: "+$logPath)
@@ -673,12 +717,16 @@ try{
     if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run in an elevated Windows PowerShell console.'}
     if([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess){throw 'Run in 64-bit Windows PowerShell.'}
     $logDir=[IO.Path]::GetFullPath($logDir)
+    $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
+    $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
+    $state.LogFile=$logPath;$state.JsonFile=$jsonPath
     [void][IO.Directory]::CreateDirectory($logDir)
     $mutex=New-Object System.Threading.Mutex($false,'Global\WindowsUpdateScripts.CombinedPatching')
     try{$owned=$mutex.WaitOne(0)}catch [System.Threading.AbandonedMutexException]{$owned=$true}
     if(-not $owned){throw 'Another combined patch workflow or its reboot action is active.'}
     Write-RunLine ("COMBINED UPDATE | {0} | {1:o}" -f $env:COMPUTERNAME,(Get-Date))
     Save-CombinedReport
+    if(-not $ScanOnly){Set-MaintenanceACPower}
     Initialize-Dependencies
     . $script:dependencyPaths['Get-InteractiveSessionSnapshot.ps1']
     Start-Worker 'Audit' $script:dependencyPaths['Get-MissingWindowsUpdates.ps1'] @{PassThru=$true}
@@ -702,8 +750,6 @@ try{
         Write-RunLine ("Selected Windows mode: "+$state.WindowsMode+"; Office updates enabled.")
         try{Invoke-OptionalSignOut}
         catch{$state.SignOut='SignOutError';Add-RunError ("Signout failed; continuing with non-forced updates: "+$_.Exception.Message)}
-        try{Set-MaintenanceACPower}
-        catch{Add-RunError ("Power configuration failed or incomplete; continuing updates: "+$_.Exception.Message)}
         Save-CombinedReport
         # Both workers launch before waiting. The Office worker cannot close apps and
         # the Windows worker cannot initiate a restart.
@@ -730,7 +776,7 @@ try{
         }
         Save-CombinedReport
         $maintenanceFinalized=$true
-    }else{Write-RunLine 'Updates declined; no power changes, signout or reboot scheduled.'}
+    }else{Write-RunLine 'Updates declined; temporary power changes will be restored. No signout or reboot scheduled.'}
 }catch{
     try{Add-RunError ("Workflow failure: "+$_.Exception.Message+" | "+$_.ScriptStackTrace)}
     catch{Write-Host ("Workflow/logging failure: "+$_.Exception.Message) -ForegroundColor Red}
@@ -750,12 +796,19 @@ try{
         }
     }
     try{
-        # All update workers, dependency cleanup and final assessment precede the prompt.
+        # Restore power even if audit, approval or servicing failed.
+        try{Restore-MaintenancePower}
+        catch{
+            $state.PowerRestoration='RestoreFailed'
+            Add-RunError ("Power restoration incomplete: "+$_.Exception.Message+" | Snapshot: "+$state.PowerSnapshotFile)
+            if($state.OriginalPowerScheme){Write-RunLine ("Manual recovery (elevated): powercfg /setactive "+$state.OriginalPowerScheme) WARN}
+        }
+        # All workers, power restoration, dependency cleanup and final assessment precede the prompt.
         if($script:stagingDirectory -and -not $jobs.Count){
             try{Remove-Item -LiteralPath $script:stagingDirectory -Recurse -Force -ErrorAction Stop}
             catch{Add-RunError ("Dependency cleanup failed: "+$_.Exception.Message)}
         }
-        if($state.UpdateApproved -and $maintenanceFinalized -and -not $jobs.Count -and $priorTaskClear){
+        if($state.UpdateApproved -and $maintenanceFinalized -and -not $jobs.Count -and $priorTaskClear -and $state.PowerRestoration -in @('Restored','ExternalPlanPreserved','NotNeeded')){
             if($NoScheduledReboot){
                 $state.Reboot='SuppressedBySwitch'
                 Write-RunLine 'Final reboot question suppressed by -NoScheduledReboot. No reboot scheduled.'
