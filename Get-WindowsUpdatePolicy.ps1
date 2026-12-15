@@ -30,11 +30,11 @@ function Convert-UpdatePolicyDate {
     return $null
 }
 function Get-UpdatePolicyBlockReason {
-    param($Update,[string]$Kind,$Policy)
+    param($Update,[string]$Kind,$Policy,[switch]$OverrideDeferrals)
     if(@($Policy.Errors).Count){return 'Policy read incomplete; defer installation until policy can be verified.'}
     $now=[datetime]::UtcNow
     $class=if($Kind -in @('Feature','OtherUpgrade')){'Feature'}elseif($Kind -eq 'Software'){'Quality'}else{$null}
-    $reasons=@()
+    $reasons=@();$timingReasons=@()
     foreach($row in $Policy.Sources){
         $v=$row.Values;$source=$row.Source
         if([string]$v.DisableWindowsUpdateAccess -eq '1'){$reasons+="$source disables Windows Update access."}
@@ -42,15 +42,15 @@ function Get-UpdatePolicyBlockReason {
         $globalEnd=Convert-UpdatePolicyDate $v.PauseUpdatesExpiryTime
         $globalStart=Convert-UpdatePolicyDate $v.PauseUpdatesStartTime
         if(($v.ContainsKey('PauseUpdatesExpiryTime') -and -not $globalEnd) -or ($v.ContainsKey('PauseUpdatesStartTime') -and -not $globalStart)){$reasons+="$source global pause date could not be parsed."}
-        elseif($globalEnd -and $globalEnd -gt $now -and (-not $globalStart -or $globalStart -le $now)){$reasons+="$source global update pause until $($globalEnd.ToString('yyyy-MM-dd HH:mm')) UTC."}
-        elseif(-not $globalEnd -and $globalStart -and $globalStart -le $now -and $globalStart.AddDays(35) -gt $now){$reasons+="$source global update pause is active."}
+        elseif($globalEnd -and $globalEnd -gt $now -and (-not $globalStart -or $globalStart -le $now)){$timingReasons+="$source global update pause until $($globalEnd.ToString('yyyy-MM-dd HH:mm')) UTC."}
+        elseif(-not $globalEnd -and $globalStart -and $globalStart -le $now -and $globalStart.AddDays(35) -gt $now){$timingReasons+="$source global update pause is active."}
         if($class){
             $startName='Pause'+$class+'UpdatesStartTime';$endName='Pause'+$class+'UpdatesEndTime';$flagName='Pause'+$class+'Updates'
             $start=Convert-UpdatePolicyDate $v[$startName];$end=Convert-UpdatePolicyDate $v[$endName]
             if(($v.ContainsKey($startName) -and -not $start) -or ($v.ContainsKey($endName) -and -not $end)){$reasons+="$source $class pause date could not be parsed."}
-            elseif($end){if($end -gt $now -and (-not $start -or $start -le $now)){$reasons+="$source $class pause until $($end.ToString('yyyy-MM-dd HH:mm')) UTC."}}
-            elseif($start){if($start -le $now -and $start.AddDays(35) -gt $now){$reasons+="$source $class pause until $($start.AddDays(35).ToString('yyyy-MM-dd HH:mm')) UTC."}}
-            elseif([string]$v[$flagName] -eq '1'){$reasons+="$source $class pause flag is enabled (no expiry available)."}
+            elseif($end){if($end -gt $now -and (-not $start -or $start -le $now)){$timingReasons+="$source $class pause until $($end.ToString('yyyy-MM-dd HH:mm')) UTC."}}
+            elseif($start){if($start -le $now -and $start.AddDays(35) -gt $now){$timingReasons+="$source $class pause until $($start.AddDays(35).ToString('yyyy-MM-dd HH:mm')) UTC."}}
+            elseif([string]$v[$flagName] -eq '1'){$timingReasons+="$source $class pause flag is enabled (no expiry available)."}
             $dayName='Defer'+$class+'UpdatesPeriodInDays';$enableName='Defer'+$class+'Updates'
             if($v.ContainsKey($dayName) -and (-not $v.ContainsKey($enableName) -or [string]$v[$enableName] -ne '0')){
                 $days=0
@@ -63,7 +63,7 @@ function Get-UpdatePolicyBlockReason {
                         $published=[datetime]::SpecifyKind($published,[DateTimeKind]::Utc)
                         if($published.Year -lt 2000 -or $published -gt $now){throw 'Invalid WUA publication date'}
                         $eligible=$published.AddDays($days)
-                        if($now -lt $eligible){$reasons+="$source $class deferral ($days days): eligible no earlier than $($eligible.ToString('yyyy-MM-dd HH:mm')) UTC (WUA publication date)."}
+                        if($now -lt $eligible){$timingReasons+="$source $class deferral ($days days): eligible no earlier than $($eligible.ToString('yyyy-MM-dd HH:mm')) UTC (WUA publication date)."}
                     }catch{$reasons+="$source $class deferral ($days days): publication date unavailable; defer conservatively."}
                 }
             }
@@ -85,6 +85,7 @@ function Get-UpdatePolicyBlockReason {
             }
         }
     }
+    if(-not $OverrideDeferrals){$reasons+=@($timingReasons)}
     if($reasons.Count){return ($reasons|Sort-Object -Unique) -join '; '}
     return $null
 }

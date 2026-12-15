@@ -5,8 +5,10 @@
 .DESCRIPTION
     Main controller for separate audit, Office, and Windows Update engines.
     Run locally, elevated, in 64-bit Windows PowerShell 5.1 or as SYSTEM.
-    Audit first; Y/Enter approves patching, then choose All, SoftwareOnly or FeatureOnly.
-    No answer to approval within 30 seconds approves All directly; menu timeout also selects All.
+    Audit first; Y explicitly approves patching, or 30-second timeout defaults Yes.
+    Select Updates, Updates and Drivers, Drivers/Firmware, Feature Update or Everything.
+    Menu timeout selects Everything. Blank or invalid keys never accept an option.
+    Deferral override requires two separate red console confirmations, each default No after 30 seconds.
     Office updates are independent of the Windows menu selection.
     Logoff is separately opt-in (y/N), then gives a 30-second ADMIN CONSOLE ONLY cancellation period.
     No script-generated notifications are sent to user sessions. Explicit signout can lose unsaved work.
@@ -50,7 +52,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.8. Test on a representative workstation before fleet deployment.
+    Version 2.0.9. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -70,8 +72,9 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.8'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.9'; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
+    DeferralOverride=$false; DeferralOverrideFirstApproved=$false; DeferralOverrideSecondApproved=$false
     PowerSnapshotFile=$null; PowerBackupFile=$null; OriginalPowerScheme=$null; TemporaryPowerScheme=$null
     PowerRestoration='NotNeeded'; PowerRestoredLocal=$null
     Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
@@ -93,7 +96,7 @@ $script:ExplicitScriptDirectory=$PSBoundParameters.ContainsKey('ScriptDirectory'
 function Write-RunLine {
     param([string]$Message,[string]$Level='INFO',[string]$Source='MAIN')
     $line='{0:yyyy-MM-dd HH:mm:ss} [{1,-7}] [{2,-7}] {3}' -f (Get-Date),$Source,$Level,$Message
-    $color=switch($Level){'ERROR'{'Red'} 'WARN'{'Yellow'} 'OK'{'Green'} default{'Gray'}}
+    $color=switch($Level){'ERROR'{'Red'} 'ALERT'{'Red'} 'WARN'{'Yellow'} 'OK'{'Green'} default{'Gray'}}
     Write-Host $line -ForegroundColor $color
     Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8 -ErrorAction Stop
 }
@@ -105,17 +108,29 @@ function Add-RunError {
 function Save-CombinedReport {
     $state | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $jsonPath -Encoding UTF8 -ErrorAction Stop
 }
+function Clear-PromptInput {
+    # Require a quiet input buffer before a new question, especially the second override.
+    # This discards queued keys, pasted input and ordinary key-repeat from the previous question.
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $quiet=[Diagnostics.Stopwatch]::StartNew()
+    try{
+        while($timer.Elapsed.TotalSeconds -lt 3){
+            if([Console]::KeyAvailable){[void][Console]::ReadKey($true);$quiet.Restart()}
+            elseif($quiet.ElapsedMilliseconds -ge 750){return $true}
+            Start-Sleep -Milliseconds 50
+        }
+    }catch{return $false}
+    return $false
+}
 function Read-TimedChoice {
-    param([string]$Question,[bool]$DefaultYes,[int]$Seconds=30)
+    param([string]$Question,[bool]$DefaultYes,[int]$Seconds=30,[switch]$RedWarning)
     $script:TimedChoiceTimedOut=$false
     $default=if($DefaultYes){'Yes'}else{'No'}
-    Write-RunLine "$Question | Default: $default after $Seconds seconds. Press Y, N, or Enter."
+    $consoleAvailable=Clear-PromptInput
+    $level=if($RedWarning){'ALERT'}else{'INFO'}
+    Write-RunLine "$Question | Default: $default after $Seconds seconds. Press Y or N only." $level
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    $consoleAvailable=$true
-    try { $null=[Console]::KeyAvailable } catch { $consoleAvailable=$false }
-    if(-not $consoleAvailable){
-        Write-RunLine "Console key input unavailable; waiting for the $default timeout default. Use -ScanOnly to avoid unattended updates." WARN
-    }
+    if(-not $consoleAvailable){Write-RunLine "Console input unavailable or not clear; waiting for timeout default $default." WARN}
     $lastBucket=-1
     while($timer.Elapsed.TotalSeconds -lt $Seconds){
         $remaining=[Math]::Max(0,[int][Math]::Ceiling($Seconds-$timer.Elapsed.TotalSeconds))
@@ -128,20 +143,16 @@ function Read-TimedChoice {
             try{
                 if([Console]::KeyAvailable){
                     $key=[Console]::ReadKey($true)
-                    if($key.Key -eq 'Y'){Write-RunLine 'Operator selected Yes.';return $true}
-                    if($key.Key -eq 'N'){Write-RunLine 'Operator selected No.';return $false}
-                    if($key.Key -eq 'Enter'){Write-RunLine "Operator accepted default: $default.";return $DefaultYes}
-                    if($key.Key -eq 'Escape'){Write-RunLine 'Operator cancelled.' WARN;return $false}
+                    if($key.KeyChar -in @('y','Y')){Write-RunLine 'Operator selected Yes.';return $true}
+                    if($key.KeyChar -in @('n','N')){Write-RunLine 'Operator selected No.';return $false}
+                    Write-RunLine 'Invalid input ignored. Press Y or N; countdown continues.' WARN
                 }
-            }catch{
-                $consoleAvailable=$false
-                Write-RunLine "Console input lost; timeout default remains $default." WARN
-            }
+            }catch{$consoleAvailable=$false;Write-RunLine "Console input lost; timeout default remains $default." WARN}
         }
-        Start-Sleep -Milliseconds 250
+        Start-Sleep -Milliseconds 100
     }
     $script:TimedChoiceTimedOut=$true
-    Write-RunLine "No response: using default $default."
+    Write-RunLine "No valid response: using timeout default $default."
     return $DefaultYes
 }
 function Initialize-Dependencies {
@@ -191,36 +202,55 @@ function Initialize-Dependencies {
     }
 }
 function Read-WindowsMode {
+    $available=Clear-PromptInput
     Write-RunLine 'WINDOWS UPDATE SELECTION (Office will update independently)'
-    Write-RunLine '  [1] All updates (default): normal/security, drivers, firmware and feature updates'
-    Write-RunLine '  [2] Software/security only: no drivers, firmware or feature/other upgrades'
-    Write-RunLine '  [3] Feature updates only'
-    Write-RunLine 'Select 1, 2, or 3. Enter or no response after 30 seconds selects All.'
+    Write-RunLine '  [1] Updates - normal/security/software updates only'
+    Write-RunLine '  [2] Updates and Drivers - software, drivers and firmware; no feature upgrades'
+    Write-RunLine '  [3] Drivers/Firmware only'
+    Write-RunLine '  [4] Feature Update only'
+    Write-RunLine '  [5] Everything (default) - all eligible Windows updates'
+    Write-RunLine 'Select 1, 2, 3, 4, or 5. No valid response after 30 seconds selects Everything.'
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    $available=$true
-    try{$null=[Console]::KeyAvailable}catch{$available=$false;Write-RunLine 'Console input unavailable; waiting for the All timeout default.' WARN}
+    if(-not $available){Write-RunLine 'Console input unavailable; waiting for Everything timeout default.' WARN}
     $last=-1
     while($timer.Elapsed.TotalSeconds -lt 30){
         $remaining=[int][Math]::Ceiling(30-$timer.Elapsed.TotalSeconds)
         $bucket=[int][Math]::Ceiling($remaining/5)
-        if($bucket -ne $last){Write-RunLine "$remaining seconds remaining | default: All";$last=$bucket}
+        if($bucket -ne $last){Write-RunLine "$remaining seconds remaining | default: Everything";$last=$bucket}
         if($available){
             try{
                 if([Console]::KeyAvailable){
                     $key=[Console]::ReadKey($true)
                     switch($key.KeyChar){
-                        '1' {return 'All'}
-                        '2' {return 'SoftwareOnly'}
-                        '3' {return 'FeatureOnly'}
+                        '1' {return 'Software'}
+                        '2' {return 'SoftwareAndDrivers'}
+                        '3' {return 'DriversOnly'}
+                        '4' {return 'FeatureOnly'}
+                        '5' {return 'All'}
+                        default {Write-RunLine 'Invalid input ignored. Enter a number from 1 through 5; countdown continues.' WARN}
                     }
-                    if($key.Key -eq 'Enter'){return 'All'}
                 }
-            }catch{$available=$false;Write-RunLine 'Console input lost; default remains All.' WARN}
+            }catch{$available=$false;Write-RunLine 'Console input lost; timeout default remains Everything.' WARN}
         }
-        Start-Sleep -Milliseconds 250
+        Start-Sleep -Milliseconds 100
     }
-    Write-RunLine 'No response: All updates selected.'
+    Write-RunLine 'No valid response: Everything selected by timeout.'
     return 'All'
+}
+function Request-DeferralOverride {
+    $state.DeferralOverride=$false
+    $state.DeferralOverrideFirstApproved=$false
+    $state.DeferralOverrideSecondApproved=$false
+    if(Read-TimedChoice 'OVERRIDE: Do you want to install updates that are intentionally deferred? (N/y)' $false 30 -RedWarning){
+        $state.DeferralOverrideFirstApproved=$true
+        if(Read-TimedChoice 'Are you sure? (N/y)' $false 30 -RedWarning){
+            $state.DeferralOverrideSecondApproved=$true
+            $state.DeferralOverride=$true
+            Write-RunLine 'OVERRIDE APPROVED: known pause/deferral timing safeguards may be bypassed for updates already offered by WUA. Native policy and other restrictions remain in force.' ALERT
+        }
+    }
+    if(-not $state.DeferralOverride){Write-RunLine 'Deferral override not approved. Existing pause and deferral safeguards remain enforced.' OK}
+    Save-CombinedReport
 }
 function Start-Worker {
     param([string]$Name,[string]$WorkerPath,[hashtable]$Options)
@@ -575,17 +605,6 @@ function Set-RestartDecision {
 
 function Request-FinalRestartApproval {
     if($state.Reboot -ne 'AwaitingAdministratorApproval'){return}
-    # Discard buffered keystrokes from earlier prompts so only a fresh affirmative
-    # response to the final question can authorize a reboot.
-    try{
-        for($i=0;$i -lt 256 -and [Console]::KeyAvailable;$i++){[void][Console]::ReadKey($true)}
-        if([Console]::KeyAvailable){throw 'Console input buffer could not be cleared.'}
-    }catch{
-        $state.Reboot='NotScheduledInputUnavailable'
-        $state.RebootDecisionLocal=(Get-Date).ToString('o')
-        Write-RunLine 'Final reboot approval input unavailable. No reboot scheduled.' WARN
-        return
-    }
     Write-RunLine 'All update work and reports are complete. Closing this console now will not schedule a reboot.' OK
     if(-not (Read-TimedChoice 'Would you like to schedule a reboot after 8 PM PC-local? (y/N)' $false 300)){
         $state.Reboot=if($script:TimedChoiceTimedOut){'NotScheduledApprovalTimedOut'}else{'NotScheduledAdministratorDeclined'}
@@ -696,6 +715,7 @@ function Show-CombinedSummary {
         Write-RunLine ("Office detail: "+$o.Detail)
     }elseif($state.UpdateApproved){Write-RunLine 'Office: result unavailable.' WARN}
     Write-RunLine ("Windows mode: "+$state.WindowsMode)
+    Write-RunLine ("Deferral override approved: "+$state.DeferralOverride)
     Write-RunLine ("Signout: "+$state.SignOut)
     Write-RunLine ("Power restoration: "+$state.PowerRestoration)
     if($state.PowerSnapshotFile){Write-RunLine ("Power snapshot: "+$state.PowerSnapshotFile)}
@@ -740,13 +760,9 @@ try{
         # the final question cannot leave an old automatic task behind.
         try{Clear-PriorWorkflowRestart;$priorTaskClear=$true}
         catch{$state.Reboot='PriorTaskRemovalUnverified';Add-RunError ("Could not verify removal of previous reboot task; no new reboot will be scheduled: "+$_.Exception.Message)}
-        $state.WindowsMode=if($script:TimedChoiceTimedOut){'All'}else{Read-WindowsMode}
-        $engineMode=switch($state.WindowsMode){
-            'All'{'All'}
-            'SoftwareOnly'{'Software'}
-            'FeatureOnly'{'FeatureOnly'}
-            default{throw "Unknown Windows mode: $($state.WindowsMode)"}
-        }
+        $state.WindowsMode=Read-WindowsMode
+        Request-DeferralOverride
+        $engineMode=$state.WindowsMode
         Write-RunLine ("Selected Windows mode: "+$state.WindowsMode+"; Office updates enabled.")
         try{Invoke-OptionalSignOut}
         catch{$state.SignOut='SignOutError';Add-RunError ("Signout failed; continuing with non-forced updates: "+$_.Exception.Message)}
@@ -759,7 +775,7 @@ try{
             $running+='Office'
         }catch{Add-RunError ("Office worker launch failed: "+$_.Exception.Message)}
         try{
-            Start-Worker 'Windows' $script:dependencyPaths['Invoke-WindowsUpdateEngine.ps1'] @{Mode=$engineMode;LogDirectory=$logDir;NoRebootPrompt=$true;NoAutoReboot=$true;FeatureTitle=$FeatureTitle}
+            Start-Worker 'Windows' $script:dependencyPaths['Invoke-WindowsUpdateEngine.ps1'] @{Mode=$engineMode;OverrideDeferrals=$state.DeferralOverride;LogDirectory=$logDir;NoRebootPrompt=$true;NoAutoReboot=$true;FeatureTitle=$FeatureTitle}
             $running+='Windows'
         }catch{Add-RunError ("Windows worker launch failed: "+$_.Exception.Message)}
         if($running.Count){Wait-Workers $running}

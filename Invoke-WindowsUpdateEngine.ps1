@@ -3,7 +3,7 @@
 .SYNOPSIS
     Installs applicable Windows updates using the native Windows Update Agent.
 .DESCRIPTION
-    Shared engine: All, Software (excludes drivers, firmware and feature/other upgrades), or FeatureOnly.
+    Shared engine: All, Software, SoftwareAndDrivers, DriversOnly or FeatureOnly.
     Uses the configured update service and does not modify update policies.
     Includes optional and preview updates if offered and allowed by this mode.
     Installs regular software, drivers/firmware, and feature updates in separate
@@ -16,7 +16,11 @@
     The combined controller owns the final optional evening reboot decision.
     Always attempts to write a structured JSON report to LogDirectory at completion.
 .PARAMETER Mode
-    Windows update selection: All, Software, or FeatureOnly.
+    Windows update selection: All, Software, SoftwareAndDrivers, DriversOnly or FeatureOnly.
+.PARAMETER OverrideDeferrals
+    Explicit operator authorization (normally passed by controller after two confirmations).
+    Skip known supplemental pause/deferral timing restrictions for WUA-offered updates only.
+    Native update source, target release, driver exclusion and unreadable policy safeguards remain.
 .PARAMETER ScanOnly
     Reports selected and excluded updates without downloading or installing.
 .PARAMETER FeatureTitle
@@ -36,7 +40,7 @@
 .PARAMETER NoAutoReboot
     Retained for compatibility; standalone engine never initiates a restart.
 .PARAMETER PauseOnCompletion
-    Waits for Enter after reporting results; use for a dedicated interactive window.
+    Waits up to 30 seconds for explicit Y or N after results; blank input is ignored.
     Do not use with unattended execution.
 .NOTES
     Run locally in elevated 64-bit Windows PowerShell 5.1 or as SYSTEM.
@@ -50,7 +54,8 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('All','Software','FeatureOnly')][string]$Mode='All',
+    [ValidateSet('All','Software','SoftwareAndDrivers','DriversOnly','FeatureOnly')][string]$Mode='All',
+    [switch]$OverrideDeferrals,
     [switch]$ScanOnly,
     [string]$FeatureTitle = '*',
     [switch]$AllowInteractive,
@@ -146,6 +151,8 @@ function Get-ConsoleModeName {
     switch ($Mode) {
         'All' {'All updates (software, drivers, firmware, feature updates)'}
         'Software' {'Software updates only (no drivers, firmware or feature updates)'}
+        'SoftwareAndDrivers' {'Software, drivers and firmware (no feature or other upgrades)'}
+        'DriversOnly' {'Drivers and firmware only'}
         'FeatureOnly' {'Windows feature updates only'}
         default {$Mode}
     }
@@ -528,6 +535,21 @@ function Test-UpdateInstallReady {
 . (Join-Path $PSScriptRoot 'Get-InteractiveSessionSnapshot.ps1')
 . (Join-Path $PSScriptRoot 'Get-WindowsUpdatePolicy.ps1')
 $script:PolicySnapshot=$null
+$script:DeferralOverrideReasons=@{}
+function Get-EnginePolicyBlockReason {
+    param($Update,[string]$Kind,$Policy,[string]$Stage)
+    $normal=Get-UpdatePolicyBlockReason -Update $Update -Kind $Kind -Policy $Policy
+    if(-not $OverrideDeferrals -or -not $normal){return $normal}
+    $remaining=Get-UpdatePolicyBlockReason -Update $Update -Kind $Kind -Policy $Policy -OverrideDeferrals
+    if(-not $remaining){
+        Write-Log ('DEFERRAL OVERRIDE [{0}] {1}: {2}' -f $Stage,$Update.Title,$normal) 'WARN'
+        $key=([string]$Update.Identity.UpdateID)+'|'+([string]$Update.Identity.RevisionNumber)
+        $script:DeferralOverrideReasons[$key]=$normal
+    }
+    return $remaining
+}
+
+
 
 function Get-LockAuditStatus {
     $guid='{0CCE921C-69AE-11D9-BED3-505054503030}'
@@ -785,6 +807,8 @@ function New-PatchReport {
         NotAttemptedOrUnconfirmed = [Math]::Max(0,$selected.Count-$script:Installed-$script:Failed)
         UpdateInventory = @($script:UpdateInventory.ToArray())
         PolicySnapshot = $script:PolicySnapshot
+        DeferralOverride = [bool]$OverrideDeferrals
+        DeferralOverrideReasons = $script:DeferralOverrideReasons
         PolicyDeferred = @($script:UpdateInventory | Where-Object {$_.PolicyReason}).Count
         PendingRebootIndicators = @($script:PendingRebootIndicators)
         InitialPendingRebootIndicators = @($script:InitialPendingRebootIndicators)
@@ -858,7 +882,7 @@ function Install-UpdateBatch {
     $toDownload = New-Object -ComObject Microsoft.Update.UpdateColl
     foreach ($entry in $Entries) {
         $update = $entry.Update
-        $reason=Get-UpdatePolicyBlockReason -Update $update -Kind $entry.Kind -Policy $policyNow
+        $reason=Get-EnginePolicyBlockReason -Update $update -Kind $entry.Kind -Policy $policyNow -Stage 'Before download'
         if($reason){
             foreach($row in @($script:UpdateInventory | Where-Object {$_.UpdateId -eq [string]$update.Identity.UpdateID -and $_.RevisionNumber -eq [int]$update.Identity.RevisionNumber})){$row.PolicyReason=$reason;$row.Outcome='Deferred by policy'}
             Write-Log ('POLICY DEFER before download: {0}: {1}' -f $entry.Title,$reason) 'WARN'
@@ -917,7 +941,7 @@ function Install-UpdateBatch {
     $allowed=New-Object -ComObject Microsoft.Update.UpdateColl
     for($i=0;$i -lt $ready.Count;$i++){
         $u=$ready.Item($i)
-        $reason=Get-UpdatePolicyBlockReason -Update $u -Kind (Get-UpdateKind $u) -Policy $policyNow
+        $reason=Get-EnginePolicyBlockReason -Update $u -Kind (Get-UpdateKind $u) -Policy $policyNow -Stage 'Before install'
         if($reason){
             foreach($row in @($script:UpdateInventory | Where-Object {$_.UpdateId -eq [string]$u.Identity.UpdateID -and $_.RevisionNumber -eq [int]$u.Identity.RevisionNumber})){$row.PolicyReason=$reason;$row.Outcome='Deferred by policy'}
             Write-Log ('POLICY DEFER before install: {0}: {1}' -f $u.Title,$reason) 'WARN'
@@ -1031,11 +1055,13 @@ try {
         $include = switch ($Mode) {
             'All'         { $true }
             'Software'    { $kind -eq 'Software' }
+            'SoftwareAndDrivers' { $kind -in @('Software','DriverFirmware') }
+            'DriversOnly' { $kind -eq 'DriverFirmware' }
             'FeatureOnly' { $kind -eq 'Feature' }
         }
         if ($kind -eq 'Feature' -and $update.Title -notlike $FeatureTitle) { $include = $false }
         $policyReason=$null
-        if($include){$policyReason=Get-UpdatePolicyBlockReason -Update $update -Kind $kind -Policy $script:PolicySnapshot}
+        if($include){$policyReason=Get-EnginePolicyBlockReason -Update $update -Kind $kind -Policy $script:PolicySnapshot -Stage 'Selection'}
         if($policyReason){$include=$false}
         $script:UpdateInventory.Add([pscustomobject]@{ Title=[string]$update.Title; Kind=$kind; Selected=[bool]$include; UpdateId=[string]$update.Identity.UpdateID; RevisionNumber=[int]$update.Identity.RevisionNumber; Outcome=$(if ($policyReason) {'Deferred by policy'} elseif ($include) {'Selected'} else {'Excluded'}); PolicyReason=$policyReason; ResultCode=$null; HResult=$null; RebootRequired=$null })
         if ($include) {
@@ -1151,9 +1177,20 @@ $statusCode = Get-PatchStatusCode
 $result = New-PatchReport -Phase 'Completed'
 Show-PatchSummary
 if ($PauseOnCompletion -and -not $ExitWithCode -and -not $script:RestartRequested) {
-    try { [void](Read-Host 'Press Enter to close the completion prompt (PowerShell remains open)') }
+    try {
+        Write-Host 'Acknowledge completion (y/N); Y or N only. No valid input in 30 seconds closes the prompt.'
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        while($timer.Elapsed.TotalSeconds -lt 30){
+            if([Console]::KeyAvailable){
+                $key=[Console]::ReadKey($true)
+                if($key.KeyChar -in @('y','Y','n','N')){break}
+                Write-Host 'Invalid input ignored. Press Y or N.' -ForegroundColor Yellow
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
     catch { Write-Log ('Pause unavailable: {0}' -f $_.Exception.Message) 'WARN' }
 }
 # Preserve existing structured output for callers; display summary above is host-only.
-$result | Select-Object -Property Computer,Mode,ScanOnly,ScanCompleted,Selected,Installed,FailedOrSkipped,NotAttemptedOrUnconfirmed,RebootRequired,RestartDecision,RestartRequested,StatusCode,JsonFile,JsonFailed,LogFile,LogFailed,InstallBlockedReason,UpdateInventory,PolicyDeferred,PolicySnapshot
+$result | Select-Object -Property Computer,Mode,ScanOnly,ScanCompleted,Selected,Installed,FailedOrSkipped,NotAttemptedOrUnconfirmed,RebootRequired,RestartDecision,RestartRequested,StatusCode,JsonFile,JsonFailed,LogFile,LogFailed,InstallBlockedReason,UpdateInventory,PolicyDeferred,PolicySnapshot,DeferralOverride,DeferralOverrideReasons
 if ($ExitWithCode) { exit $statusCode }
