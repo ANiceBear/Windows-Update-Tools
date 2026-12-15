@@ -6,9 +6,9 @@
     Main controller for separate audit, Office, and Windows Update engines.
     Run locally, elevated, in 64-bit Windows PowerShell 5.1 or as SYSTEM.
     Audit first; Y/Enter approves patching, then choose All, SoftwareOnly or FeatureOnly.
-    No answer to approval within 300 seconds approves All directly; menu timeout also selects All.
+    No answer to approval within 30 seconds approves All directly; menu timeout also selects All.
     Office updates are independent of the Windows menu selection.
-    Logoff is separately opt-in (y/N), then gives a five-minute warning and cancellation period.
+    Logoff is separately opt-in (y/N), then gives a 30-second warning and cancellation period.
     Only one verified interactive session can be logged off; never log off the executing session.
     Office always uses forceappshutdown=false; there is no direct process termination.
     Windows Update and Office Click-to-Run run in isolated PowerShell background jobs.
@@ -18,7 +18,7 @@
     and closing the lid is configured to do nothing. Select High Performance on AC-powered
     systems without a battery, otherwise set AC Best Performance or AC processor performance.
     Battery settings and the system-wide hibernation feature are left unchanged.
-    After patch attempts, schedules one non-forced restart at 20:05 local or at least five minutes
+    After patch attempts, schedules one non-forced restart at 20:00:30 local or at least 30 seconds
     later if it is already after 20:05. If that would cross midnight, schedules the next evening.
     Reboot is scheduled only with affirmative Windows restart evidence, even if no updates installed.
     Installed updates or an Office application restart alone do not justify a Windows reboot.
@@ -45,7 +45,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.3. Test on a representative workstation before fleet deployment.
+    Version 2.0.4. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -65,7 +65,7 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.3'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.4'; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
     RebootEvidence=@(); RebootCheckErrors=@(); WindowsUpdateRequestedRestart=$false; RebootBootMarker=$null
@@ -96,7 +96,7 @@ function Save-CombinedReport {
     $state | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $jsonPath -Encoding UTF8 -ErrorAction Stop
 }
 function Read-TimedChoice {
-    param([string]$Question,[bool]$DefaultYes,[int]$Seconds=300)
+    param([string]$Question,[bool]$DefaultYes,[int]$Seconds=30)
     $script:TimedChoiceTimedOut=$false
     $default=if($DefaultYes){'Yes'}else{'No'}
     Write-RunLine "$Question | Default: $default after $Seconds seconds. Press Y, N, or Enter."
@@ -109,7 +109,7 @@ function Read-TimedChoice {
     $lastBucket=-1
     while($timer.Elapsed.TotalSeconds -lt $Seconds){
         $remaining=[Math]::Max(0,[int][Math]::Ceiling($Seconds-$timer.Elapsed.TotalSeconds))
-        $bucket=[int][Math]::Floor($remaining/30)
+        $bucket=[int][Math]::Ceiling($remaining/5)
         if($bucket -ne $lastBucket){
             Write-RunLine ("{0} seconds remaining | default: {1}" -f $remaining,$default)
             $lastBucket=$bucket
@@ -184,14 +184,14 @@ function Read-WindowsMode {
     Write-RunLine '  [1] All updates (default): normal/security, drivers, firmware and feature updates'
     Write-RunLine '  [2] Software/security only: no drivers, firmware or feature/other upgrades'
     Write-RunLine '  [3] Feature updates only'
-    Write-RunLine 'Select 1, 2, or 3. Enter or no response after 300 seconds selects All.'
+    Write-RunLine 'Select 1, 2, or 3. Enter or no response after 30 seconds selects All.'
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $available=$true
     try{$null=[Console]::KeyAvailable}catch{$available=$false;Write-RunLine 'Console input unavailable; waiting for the All timeout default.' WARN}
     $last=-1
-    while($timer.Elapsed.TotalSeconds -lt 300){
-        $remaining=[int][Math]::Ceiling(300-$timer.Elapsed.TotalSeconds)
-        $bucket=[int][Math]::Floor($remaining/30)
+    while($timer.Elapsed.TotalSeconds -lt 30){
+        $remaining=[int][Math]::Ceiling(30-$timer.Elapsed.TotalSeconds)
+        $bucket=[int][Math]::Ceiling($remaining/5)
         if($bucket -ne $last){Write-RunLine "$remaining seconds remaining | default: All";$last=$bucket}
         if($available){
             try{
@@ -294,17 +294,17 @@ function Invoke-OptionalSignOut {
         $state.SignOut='Declined';return
     }
     $approvedKey=Get-SessionKey $target
-    $notice='IT maintenance: your Windows session will be signed out in 5 minutes. Save your work now.'
-    $msgOutput=& "$env:SystemRoot\System32\msg.exe" "$($target.Id)" /time:300 $notice 2>&1
+    $notice='IT maintenance: your Windows session will be signed out in 30 seconds. Save your work now.'
+    $msgOutput=& "$env:SystemRoot\System32\msg.exe" "$($target.Id)" /time:30 $notice 2>&1
     $msgCode=$LASTEXITCODE
     foreach($line in $msgOutput){Write-RunLine ([string]$line)}
     if($msgCode -ne 0){$state.SignOut='WarningDeliveryFailed';Write-RunLine "User warning failed (msg.exe $msgCode); signout cancelled." WARN;return}
-    Write-RunLine 'Signout approved. Five-minute countdown started; press N or Esc to cancel.' WARN
+    Write-RunLine 'Signout approved. 30-second countdown started; press N or Esc to cancel.' WARN
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $last=-1
-    while($timer.Elapsed.TotalSeconds -lt 300){
-        $remaining=[int][Math]::Ceiling(300-$timer.Elapsed.TotalSeconds)
-        $bucket=[int][Math]::Floor($remaining/30)
+    while($timer.Elapsed.TotalSeconds -lt 30){
+        $remaining=[int][Math]::Ceiling(30-$timer.Elapsed.TotalSeconds)
+        $bucket=[int][Math]::Ceiling($remaining/5)
         if($bucket -ne $last){Write-RunLine "Signout in $remaining seconds." WARN;$last=$bucket}
         try{
             if([Console]::KeyAvailable){
@@ -521,10 +521,10 @@ function Set-RestartDecision {
 
 function Register-EveningRestart {
     $now=Get-Date
-    $at=$now.Date.AddHours(20).AddMinutes(5)
-    if($now.AddMinutes(5) -gt $at){
-        $at=$now.AddMinutes(5)
-        if($at.Date -ne $now.Date){$at=$now.Date.AddDays(1).AddHours(20).AddMinutes(5)}
+    $at=$now.Date.AddHours(20).AddSeconds(30)
+    if($now.AddSeconds(30) -gt $at){
+        $at=$now.AddSeconds(30)
+        if($at.Date -ne $now.Date){$at=$now.Date.AddDays(1).AddHours(20).AddSeconds(30)}
     }
     # All executable task logic lives in the task action; no writable script path is executed as SYSTEM.
     $taskBody=@'
