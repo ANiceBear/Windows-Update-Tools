@@ -52,7 +52,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.9. Test on a representative workstation before fleet deployment.
+    Version 2.0.10. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -72,7 +72,7 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.9'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.10'; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     DeferralOverride=$false; DeferralOverrideFirstApproved=$false; DeferralOverrideSecondApproved=$false
     PowerSnapshotFile=$null; PowerBackupFile=$null; OriginalPowerScheme=$null; TemporaryPowerScheme=$null
@@ -706,9 +706,26 @@ function Show-CombinedSummary {
             Write-RunLine ("Failed/skipped: {0} | {1} | {2}" -f $failure.Title,$failure.Outcome,$failure.HResult) WARN
         }
         if($failed.Count -gt 5){Write-RunLine ("{0} additional failed/skipped updates; see Windows report." -f ($failed.Count-5)) WARN}
+        $deferred=@($w.UpdateInventory|Where-Object {$_.PolicyReason})
+        Write-RunLine ("Policy deferred (selected mode): "+$deferred.Count) $(if($deferred.Count){'WARN'}else{'INFO'})
+        foreach($entry in $deferred){
+            $label=if($entry.OverrideAvailable){'override available'}else{'not overridable'}
+            Write-RunLine ("Deferred: {0} | {1} | {2}" -f $entry.Title,$entry.PolicyReason,$label) WARN
+        }
+        if(@($deferred|Where-Object OverrideAvailable).Count){Write-RunLine 'Timing deferrals can be overridden on a subsequent run with both confirmations, if Windows permits.' WARN}
         if($w.InstallBlockedReason){Write-RunLine ("Windows blocker: "+$w.InstallBlockedReason) WARN}
         Write-RunLine ("Windows result code: {0} | report: {1}" -f $w.StatusCode,$w.JsonFile)
-    }elseif($state.UpdateApproved){Write-RunLine 'Windows: result unavailable.' WARN}
+    }else{
+        if($state.UpdateApproved){Write-RunLine 'Windows: result unavailable.' WARN}
+        if($state.Audit -and $state.Audit.DeferredUpdates.Count){
+            Write-RunLine ("Policy deferred at audit: "+$state.Audit.DeferredUpdates.Count) WARN
+            foreach($entry in $state.Audit.DeferredUpdates){
+                $label=if($entry.OverrideAvailable){'override available'}else{'not overridable'}
+                Write-RunLine ("Deferred: {0} | {1} | {2}" -f $entry.Title,$entry.PolicyReason,$label) WARN
+            }
+            if(@($state.Audit.DeferredUpdates|Where-Object OverrideAvailable).Count){Write-RunLine 'Timing deferrals can be overridden with both confirmations, if Windows permits.' WARN}
+        }
+    }
     if($state.Office){
         $o=$state.Office
         Write-RunLine ("Office: {0} | {1} -> {2} | target: {3} | verified: {4}" -f $o.Status,$o.BeforeBuild,$o.AfterBuild,$o.ExpectedBuild,$o.UpdateCompletionVerified)

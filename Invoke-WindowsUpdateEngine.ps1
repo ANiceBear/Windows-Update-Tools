@@ -232,7 +232,9 @@ function Show-PatchSummary {
     $unconfirmed=[Math]::Max(0,$selected.Count-$script:Installed-$script:Failed)
     Write-ConsoleField 'Updates offered' $offered
     Write-ConsoleField 'Selected for this mode' $selected.Count
-    Write-ConsoleField 'Excluded by this mode' $excluded
+    Write-ConsoleField 'Excluded by this mode or policy' $excluded
+    $policyDeferred=@($script:UpdateInventory|Where-Object {$_.PolicyReason})
+    Write-ConsoleField 'Policy deferred' $policyDeferred.Count $(if($policyDeferred.Count){'Yellow'}else{'Gray'})
     Write-ConsoleField 'Installed successfully' $script:Installed Green
     Write-ConsoleField 'Failed / skipped' $script:Failed $(if ($script:Failed -gt 0) {'Red'} else {'Green'})
     Write-ConsoleField 'Not attempted / unconfirmed' $unconfirmed $(if ($unconfirmed -gt 0) {'Yellow'} else {'Gray'})
@@ -244,12 +246,18 @@ function Show-PatchSummary {
         }
         $color=switch -Regex ($outcome) {'^Installed$' {'Green';break} '^Failed|^Skipped' {'Red';break} '^Excluded' {'Gray';break} default {'Yellow'}}
         Write-Host ('    [{0}] [{1}] {2}' -f $outcome,$u.Kind,$u.Title) -ForegroundColor $color
+        if($u.PolicyReason){
+            $label=if($u.OverrideAvailable){'override available'}else{'not overridable'}
+            Write-Host ('      {0} | {1}' -f $u.PolicyReason,$label) -ForegroundColor Yellow
+            continue
+        }
         Write-Host ('      Update ID: {0} | Revision: {1}' -f $u.UpdateId,$u.RevisionNumber)
         if ($null -ne $u.ResultCode) {Write-Host ('      WUA result: {0} ({1}) | HRESULT: {2}' -f (Get-ResultName $u.ResultCode),$u.ResultCode,$u.HResult)}
         elseif ($null -ne $u.HResult) {Write-Host ('      HRESULT: {0}' -f $u.HResult) -ForegroundColor Red}
         if ($null -ne $u.RebootRequired) {Write-Host ('      Update requires restart: {0}' -f (Format-ConsoleBoolean $u.RebootRequired))}
     }
     Write-Host ''
+    if(@($policyDeferred|Where-Object OverrideAvailable).Count){Write-Host '  Timing deferrals can be overridden with both controller confirmations; native policy still applies.' -ForegroundColor Yellow}
     Write-Host '  WINDOWS UPDATE READINESS' -ForegroundColor Cyan
     Write-ConsoleField 'Preflight install ready' (Format-ConsoleBoolean $script:PreflightInstallReady)
     Write-ConsoleField 'Scan blocker' $(if ($script:ScanBlockedReason) {$script:ScanBlockedReason} else {'None reported'})
@@ -536,14 +544,18 @@ function Test-UpdateInstallReady {
 . (Join-Path $PSScriptRoot 'Get-WindowsUpdatePolicy.ps1')
 $script:PolicySnapshot=$null
 $script:DeferralOverrideReasons=@{}
+$script:PolicyOverrideAvailability=@{}
 function Get-EnginePolicyBlockReason {
     param($Update,[string]$Kind,$Policy,[string]$Stage)
     $normal=Get-UpdatePolicyBlockReason -Update $Update -Kind $Kind -Policy $Policy
-    if(-not $OverrideDeferrals -or -not $normal){return $normal}
+    $key=([string]$Update.Identity.UpdateID)+'|'+([string]$Update.Identity.RevisionNumber)
+    $script:PolicyOverrideAvailability[$key]=$false
+    if(-not $normal){return $normal}
     $remaining=Get-UpdatePolicyBlockReason -Update $Update -Kind $Kind -Policy $Policy -OverrideDeferrals
+    $script:PolicyOverrideAvailability[$key]=(-not [bool]$remaining)
+    if(-not $OverrideDeferrals){return $normal}
     if(-not $remaining){
         Write-Log ('DEFERRAL OVERRIDE [{0}] {1}: {2}' -f $Stage,$Update.Title,$normal) 'WARN'
-        $key=([string]$Update.Identity.UpdateID)+'|'+([string]$Update.Identity.RevisionNumber)
         $script:DeferralOverrideReasons[$key]=$normal
     }
     return $remaining
@@ -884,7 +896,7 @@ function Install-UpdateBatch {
         $update = $entry.Update
         $reason=Get-EnginePolicyBlockReason -Update $update -Kind $entry.Kind -Policy $policyNow -Stage 'Before download'
         if($reason){
-            foreach($row in @($script:UpdateInventory | Where-Object {$_.UpdateId -eq [string]$update.Identity.UpdateID -and $_.RevisionNumber -eq [int]$update.Identity.RevisionNumber})){$row.PolicyReason=$reason;$row.Outcome='Deferred by policy'}
+            foreach($row in @($script:UpdateInventory | Where-Object {$_.UpdateId -eq [string]$update.Identity.UpdateID -and $_.RevisionNumber -eq [int]$update.Identity.RevisionNumber})){$row.PolicyReason=$reason;$row.OverrideAvailable=[bool]$script:PolicyOverrideAvailability[([string]$update.Identity.UpdateID)+'|'+([string]$update.Identity.RevisionNumber)];$row.Outcome='Deferred by policy'}
             Write-Log ('POLICY DEFER before download: {0}: {1}' -f $entry.Title,$reason) 'WARN'
             continue
         }
@@ -943,7 +955,7 @@ function Install-UpdateBatch {
         $u=$ready.Item($i)
         $reason=Get-EnginePolicyBlockReason -Update $u -Kind (Get-UpdateKind $u) -Policy $policyNow -Stage 'Before install'
         if($reason){
-            foreach($row in @($script:UpdateInventory | Where-Object {$_.UpdateId -eq [string]$u.Identity.UpdateID -and $_.RevisionNumber -eq [int]$u.Identity.RevisionNumber})){$row.PolicyReason=$reason;$row.Outcome='Deferred by policy'}
+            foreach($row in @($script:UpdateInventory | Where-Object {$_.UpdateId -eq [string]$u.Identity.UpdateID -and $_.RevisionNumber -eq [int]$u.Identity.RevisionNumber})){$row.PolicyReason=$reason;$row.OverrideAvailable=[bool]$script:PolicyOverrideAvailability[([string]$u.Identity.UpdateID)+'|'+([string]$u.Identity.RevisionNumber)];$row.Outcome='Deferred by policy'}
             Write-Log ('POLICY DEFER before install: {0}: {1}' -f $u.Title,$reason) 'WARN'
         }else{[void]$allowed.Add($u)}
     }
@@ -1063,7 +1075,7 @@ try {
         $policyReason=$null
         if($include){$policyReason=Get-EnginePolicyBlockReason -Update $update -Kind $kind -Policy $script:PolicySnapshot -Stage 'Selection'}
         if($policyReason){$include=$false}
-        $script:UpdateInventory.Add([pscustomobject]@{ Title=[string]$update.Title; Kind=$kind; Selected=[bool]$include; UpdateId=[string]$update.Identity.UpdateID; RevisionNumber=[int]$update.Identity.RevisionNumber; Outcome=$(if ($policyReason) {'Deferred by policy'} elseif ($include) {'Selected'} else {'Excluded'}); PolicyReason=$policyReason; ResultCode=$null; HResult=$null; RebootRequired=$null })
+        $script:UpdateInventory.Add([pscustomobject]@{ Title=[string]$update.Title; Kind=$kind; Selected=[bool]$include; UpdateId=[string]$update.Identity.UpdateID; RevisionNumber=[int]$update.Identity.RevisionNumber; Outcome=$(if ($policyReason) {'Deferred by policy'} elseif ($include) {'Selected'} else {'Excluded'}); PolicyReason=$policyReason; OverrideAvailable=[bool]$script:PolicyOverrideAvailability[([string]$update.Identity.UpdateID)+'|'+([string]$update.Identity.RevisionNumber)]; ResultCode=$null; HResult=$null; RebootRequired=$null })
         if ($include) {
             $selected += [pscustomobject]@{
                 Update = $update; Title = [string]$update.Title; Kind = $kind

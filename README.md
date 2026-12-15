@@ -2,7 +2,7 @@
 
 Modular PowerShell tools for auditing and installing Windows and Microsoft Office Click-to-Run updates on Windows workstations.
 
-**Version 2.0.9.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
+**Version 2.0.10.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
 
 ## Quick start
 
@@ -103,3 +103,7 @@ Restore and remove the clone in finalization, including declined updates or hand
 Menu: 1 Updates (software/security), 2 Updates and Drivers (software/security plus drivers/firmware), 3 Drivers/Firmware only, 4 Feature Update only, 5 Everything (including other upgrades). Office remains independent of this menu. A 30-second selection timeout defaults to Everything. Only explicit option keys are accepted; Enter, blank input and other invalid keys do not accept defaults early. All Y/N prompts accept only Y or N; the final reboot approval still has a five-minute No default. The separate signout cancellation countdown retains N/Esc.
 
 After selecting a mode, the administrator sees red OVERRIDE and Are you sure? prompts, each with a 30-second default No. Both must receive a fresh explicit Y. The override applies only to known supplemental pause/deferral timing restrictions for updates offered by the configured WUA source; it does not change registry or MDM policy, target release/product, driver exclusions, update source, unreadable policy or metadata, quiet-install safeguards, or Office policies. Windows may withhold updates or refuse installation despite this approval. Override decisions and affected update reasons are logged and included in reports. Standalone engine modes also accept SoftwareAndDrivers and DriversOnly; the explicit OverrideDeferrals switch is intended for use by the confirmed controller or a separately authorized administrator.
+
+## Concise deferred-update reporting (v2.0.10)
+
+Audit lists each offered policy-deferred update, reason and whether the two-confirmation timing override is available, even if a pending reboot or busy installer blocks installation. The audit result includes the deferred update inventory and policy-read status. The final Windows report lists actual policy-deferred updates in the selected mode with the same reason and override label. Native source-withheld updates cannot be enumerated. Target releases, excluded drivers, unreadable policy and other hard restrictions are not overridable.

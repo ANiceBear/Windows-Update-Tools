@@ -349,6 +349,9 @@ $script:AuditSummary = [ordered]@{
     WindowsText = 'Unknown - audit not completed'
     WindowsColor = 'Yellow'
     WindowsAction = $null
+    DeferredUpdates = @()
+    PolicyInventoryComplete = $false
+    InstallerBlockers = @()
     OfficeText = 'Unknown - audit not completed'
     OfficeColor = 'Yellow'
     OfficeAction = $null
@@ -532,24 +535,9 @@ try {
     if ($installer.IsBusy) {
         $blockers += 'Windows Update installer is busy.'
     }
-    if ($blockers.Count -gt 0) {
-        $script:AuditSummary.WindowsText = ('{0} offered - installation blocked' -f $scan.Updates.Count)
-        $actions = @()
-        if ($system.RebootRequired -or $installer.RebootRequiredBeforeInstallation) { $actions += 'Restart Windows' }
-        if ($installer.IsBusy) { $actions += 'Wait for installer' }
-        $script:AuditSummary.WindowsAction = ($actions -join '; ') + ', then rescan'
-        Write-Host ''
-        Write-Host ('INSTALLATION BLOCKED | {0} applicable update(s) offered' -f $scan.Updates.Count) -ForegroundColor Yellow
-        foreach ($blocker in $blockers) { Write-Warning $blocker }
-        Write-Host 'Resolve the blocker and rerun the audit. Offered updates are not listed as currently installable.'
-        return
-    }
-
+    $script:AuditSummary.InstallerBlockers=@($blockers)
     $stage = 'Classifying applicable updates'
     $policy=Get-WindowsUpdatePolicySnapshot
-    foreach($source in $policy.Sources){
-        foreach($key in @($source.Values.Keys|Sort-Object)){Write-Host ("Policy [{0}] {1}={2}" -f $source.Source,$key,$source.Values[$key])}
-    }
     foreach($err in $policy.Errors){Write-Warning ('Policy read incomplete: '+$err)}
     $seen = @{}
     $entries = @(
@@ -564,20 +552,42 @@ try {
                     if ($article) { 'KB' + ($article -replace '^KB', '') }
                 }
             )
+            $kind=Get-UpdateGroup -Update $update
+            $reason=Get-UpdatePolicyBlockReason -Update $update -Kind $kind -Policy $policy
+            $overrideAvailable=$false
+            if($reason){$overrideAvailable=-not [bool](Get-UpdatePolicyBlockReason -Update $update -Kind $kind -Policy $policy -OverrideDeferrals)}
             [pscustomobject]@{
-                Title = [string]$update.Title
-                KB = $kb -join ', '
-                Group = Get-UpdateGroup -Update $update
-                PolicyReason = Get-UpdatePolicyBlockReason -Update $update -Kind (Get-UpdateGroup -Update $update) -Policy $policy
+                Title=[string]$update.Title; KB=$kb -join ', '; Group=$kind
+                UpdateId=$id; PolicyReason=$reason; OverrideAvailable=[bool]$overrideAvailable
             }
         }
     )
 
     $deferred=@($entries | Where-Object {$_.PolicyReason})
     $entries=@($entries | Where-Object {-not $_.PolicyReason})
-    if($deferred.Count){
-        Write-Host 'DEFERRED BY UPDATE POLICY' -ForegroundColor Yellow
-        foreach($entry in $deferred){Write-Warning ($entry.Title+': '+$entry.PolicyReason)}
+    $script:AuditSummary.DeferredUpdates=@($deferred)
+    $script:AuditSummary.PolicyInventoryComplete=($policy.Errors.Count -eq 0)
+    Write-Host ("POLICY DEFERRED ({0})" -f $deferred.Count) -ForegroundColor $(if($deferred.Count){'Yellow'}else{'Gray'})
+    foreach($entry in $deferred){
+        $label=if($entry.OverrideAvailable){'override available'}else{'not overridable'}
+        Write-Host ("  - {0} | {1} | {2}" -f $entry.Title,$entry.PolicyReason,$label) -ForegroundColor Yellow
+    }
+    if(@($deferred|Where-Object OverrideAvailable).Count){
+        Write-Host 'Timing deferrals can be overridden with both administrator confirmations; Windows must still permit installation.' -ForegroundColor Yellow
+    }
+    Write-Host 'Updates withheld by the configured update source cannot be listed or overridden here.' -ForegroundColor Gray
+    if ($blockers.Count -gt 0) {
+        $script:AuditSummary.WindowsText = ('{0} offered - installation blocked' -f $scan.Updates.Count)
+        $actions = @()
+        if ($system.RebootRequired -or $installer.RebootRequiredBeforeInstallation) { $actions += 'Restart Windows' }
+        if ($installer.IsBusy) { $actions += 'Wait for installer' }
+        $script:AuditSummary.WindowsAction = ($actions -join '; ') + ', then rescan'
+        Write-Host ''
+        Write-Host ('INSTALLATION BLOCKED | {0} applicable update(s) offered' -f $scan.Updates.Count) -ForegroundColor Yellow
+        foreach ($blocker in $blockers) { Write-Warning $blocker }
+        Write-Host 'Resolve the blocker and rerun the audit. Offered updates are not listed as currently installable.'
+        if($deferred.Count){$script:AuditSummary.WindowsText += (' | {0} policy-deferred' -f $deferred.Count)}
+        return
     }
     $softwareCount = @($entries | Where-Object {$_.Group -in @('Software','OtherUpgrade')}).Count
     $driverCount = @($entries | Where-Object Group -eq 'DriverFirmware').Count
@@ -632,5 +642,5 @@ Invoke-OfficeAudit
 Write-FinalAuditSummary
 
 if($PassThru){
-    [pscustomobject]@{AuditResult=$true;WindowsText=$script:AuditSummary.WindowsText;OfficeText=$script:AuditSummary.OfficeText;WindowsAction=$script:AuditSummary.WindowsAction;OfficeAction=$script:AuditSummary.OfficeAction}
+    [pscustomobject]@{AuditResult=$true;WindowsText=$script:AuditSummary.WindowsText;OfficeText=$script:AuditSummary.OfficeText;WindowsAction=$script:AuditSummary.WindowsAction;OfficeAction=$script:AuditSummary.OfficeAction;DeferredUpdates=@($script:AuditSummary.DeferredUpdates);PolicyInventoryComplete=$script:AuditSummary.PolicyInventoryComplete;InstallerBlockers=@($script:AuditSummary.InstallerBlockers)}
 }
