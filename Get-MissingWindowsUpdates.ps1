@@ -589,20 +589,23 @@ try {
         if($deferred.Count){$script:AuditSummary.WindowsText += (' | {0} policy-deferred' -f $deferred.Count)}
         return
     }
-    $softwareCount = @($entries | Where-Object {$_.Group -in @('Software','OtherUpgrade')}).Count
+    $softwareCount = @($entries | Where-Object Group -eq 'Software').Count
+    $otherUpgradeCount=@($entries|Where-Object Group -eq 'OtherUpgrade').Count
     $driverCount = @($entries | Where-Object Group -eq 'DriverFirmware').Count
     $featureCount = @($entries | Where-Object Group -eq 'Feature').Count
     $script:AuditSummary.WindowsText = ('{0} missing | {1} normal/security, {2} drivers/firmware, {3} feature' -f $entries.Count,$softwareCount,$driverCount,$featureCount)
+    if($otherUpgradeCount){$script:AuditSummary.WindowsText += (' | {0} unclassified upgrade(s) excluded' -f $otherUpgradeCount)}
     if($deferred.Count){$script:AuditSummary.WindowsText += (' | {0} policy-deferred' -f $deferred.Count)}
     $script:AuditSummary.WindowsColor = if ($entries.Count -or $deferred.Count -or $policy.Errors.Count) { 'Yellow' } else { 'Green' }
     if($deferred.Count -and -not $entries.Count){$script:AuditSummary.WindowsAction='Wait for update policy eligibility; rescan'}
     if ($entries.Count) { $script:AuditSummary.WindowsAction = 'Install applicable Windows updates' }
 
-    Write-UpdateGroup -Heading 'Normal / Security Updates' -Entries @($entries | Where-Object {$_.Group -in @('Software','OtherUpgrade')})
+    Write-UpdateGroup -Heading 'Normal / Security Updates' -Entries @($entries | Where-Object Group -eq 'Software')
     Write-UpdateGroup -Heading 'Drivers / Firmware' -Entries @($entries | Where-Object Group -eq 'DriverFirmware')
-    Write-UpdateGroup -Heading 'Feature Updates' -Entries @($entries | Where-Object Group -eq 'Feature')
+    Write-UpdateGroup -Heading 'Feature Updates (separate approval required)' -Entries @($entries | Where-Object Group -eq 'Feature')
+    if($otherUpgradeCount){Write-UpdateGroup -Heading 'Unclassified upgrades (excluded)' -Entries @($entries|Where-Object Group -eq 'OtherUpgrade')}
     Write-Host ''
-    Write-Host ('TOTAL AVAILABLE: {0}' -f $entries.Count) -ForegroundColor $(if ($entries.Count) { 'Yellow' } else { 'Green' })
+    Write-Host ('NORMAL UPDATES: {0} | FEATURE UPDATES: {1}' -f ($softwareCount+$driverCount),$featureCount) -ForegroundColor $(if ($entries.Count) { 'Yellow' } else { 'Green' })
     if ($entries.Count -eq 0) {
         if($deferred.Count){Write-Host 'No policy-eligible updates; deferred updates are not counted as installable.' -ForegroundColor Yellow}
         elseif($policy.Errors.Count){Write-Warning 'No offered updates; policy could not be fully verified.'}

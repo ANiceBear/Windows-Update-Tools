@@ -3,7 +3,7 @@
 .SYNOPSIS
     Installs applicable Windows updates using the native Windows Update Agent.
 .DESCRIPTION
-    Shared engine: All, Software, SoftwareAndDrivers, DriversOnly or FeatureOnly.
+    Shared engine: All (normal software/drivers/firmware, no feature or unclassified upgrades), Software, SoftwareAndDrivers, DriversOnly or explicitly selected FeatureOnly.
     Uses the configured update service and does not modify update policies.
     Includes optional and preview updates if offered and allowed by this mode.
     Installs regular software, drivers/firmware, and feature updates in separate
@@ -149,7 +149,7 @@ function Format-ConsoleBoolean {
 
 function Get-ConsoleModeName {
     switch ($Mode) {
-        'All' {'All updates (software, drivers, firmware, feature updates)'}
+        'All' {'All normal updates (software, drivers, firmware; excludes feature and unclassified upgrades)'}
         'Software' {'Software updates only (no drivers, firmware or feature updates)'}
         'SoftwareAndDrivers' {'Software, drivers and firmware (no feature or other upgrades)'}
         'DriversOnly' {'Drivers and firmware only'}
@@ -364,6 +364,19 @@ function Get-UpdateKind {
     # Do not assume every upgrade classification is an OS feature update.
     if ($upgrade) { return 'OtherUpgrade' }
     return 'Software'
+}
+
+function Test-NormalUpdateBundle {
+    param($Update,[int]$Depth=0)
+    if($Depth -gt 16){return $false}
+    try{
+        if((Get-UpdateKind $Update) -in @('Feature','OtherUpgrade')){return $false}
+        $children=$Update.BundledUpdates
+        for($i=0;$i -lt $children.Count;$i++){
+            if(-not (Test-NormalUpdateBundle -Update $children.Item($i) -Depth ($Depth+1))){return $false}
+        }
+        return $true
+    }catch{return $false}
 }
 
 function Format-HResult {
@@ -1065,13 +1078,17 @@ try {
         $update = $scan.Updates.Item($i)
         $kind = Get-UpdateKind $update
         $include = switch ($Mode) {
-            'All'         { $true }
+            'All'         { $kind -in @('Software','DriverFirmware') }
             'Software'    { $kind -eq 'Software' }
             'SoftwareAndDrivers' { $kind -in @('Software','DriverFirmware') }
             'DriversOnly' { $kind -eq 'DriverFirmware' }
             'FeatureOnly' { $kind -eq 'Feature' }
         }
         if ($kind -eq 'Feature' -and $update.Title -notlike $FeatureTitle) { $include = $false }
+        if($include -and $Mode -ne 'FeatureOnly' -and -not (Test-NormalUpdateBundle -Update $update)){
+            $include=$false
+            Write-Log ('EXCLUDE UPGRADE OR UNVERIFIED BUNDLE: '+$update.Title) 'WARN'
+        }
         $policyReason=$null
         if($include){$policyReason=Get-EnginePolicyBlockReason -Update $update -Kind $kind -Policy $script:PolicySnapshot -Stage 'Selection'}
         if($policyReason){$include=$false}

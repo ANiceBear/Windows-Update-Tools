@@ -5,12 +5,14 @@
 .DESCRIPTION
     Main controller for separate audit, Office, and Windows Update engines.
     Run locally, elevated, in 64-bit Windows PowerShell 5.1 or as SYSTEM.
-    Audit first; Y explicitly approves patching, or 30-second timeout defaults Yes.
+    Temporary AC power and session checks/signout precede the audit; then approve updates.
+    Inactive over 2h after 18:00 or over 12h at any time defaults signout Yes only with verified evidence.
     Select Updates, Updates and Drivers, Drivers/Firmware, Feature Update or Everything.
-    Menu timeout selects Everything. Blank or invalid keys never accept an option.
+    Menu timeout selects All non-feature updates. Feature-only selection needs separate explicit Y.
+    No recurring countdown lines. Blank or invalid keys never accept an option.
     Deferral override requires two separate red console confirmations, each default No after 30 seconds.
     Office updates are independent of the Windows menu selection.
-    Logoff is separately opt-in (y/N), then gives a 30-second ADMIN CONSOLE ONLY cancellation period.
+    Logoff uses the inactivity-based default and a 30-second admin-only cancellation window.
     No script-generated notifications are sent to user sessions. Explicit signout can lose unsaved work.
     Native Windows, Office, and driver UI is outside the script's full control; no notification policy is changed.
     Only one verified interactive session can be logged off; never log off the executing session.
@@ -52,7 +54,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.10. Test on a representative workstation before fleet deployment.
+    Version 2.0.11. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -72,9 +74,10 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.10'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.11'; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     DeferralOverride=$false; DeferralOverrideFirstApproved=$false; DeferralOverrideSecondApproved=$false
+    SessionAssessment=$null; SignOutDefaultYes=$false; FeatureUpdateApproved=$false
     PowerSnapshotFile=$null; PowerBackupFile=$null; OriginalPowerScheme=$null; TemporaryPowerScheme=$null
     PowerRestoration='NotNeeded'; PowerRestoredLocal=$null
     Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
@@ -123,31 +126,31 @@ function Clear-PromptInput {
     return $false
 }
 function Read-TimedChoice {
-    param([string]$Question,[bool]$DefaultYes,[int]$Seconds=30,[switch]$RedWarning)
+    param([string]$Question,[bool]$DefaultYes,[int]$Seconds=30,[switch]$RedWarning,[switch]$RequireConsoleForYes)
     $script:TimedChoiceTimedOut=$false
-    $default=if($DefaultYes){'Yes'}else{'No'}
     $consoleAvailable=Clear-PromptInput
     $level=if($RedWarning){'ALERT'}else{'INFO'}
+    $default=if($DefaultYes){'Yes'}else{'No'}
     Write-RunLine "$Question | Default: $default after $Seconds seconds. Press Y or N only." $level
+    if(-not $consoleAvailable -and $RequireConsoleForYes){
+        Write-RunLine 'Console input unavailable; signout not approved.' WARN;return $false
+    }
+    if(-not $consoleAvailable){Write-RunLine "Console input unavailable; waiting for timeout default $default." WARN}
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    if(-not $consoleAvailable){Write-RunLine "Console input unavailable or not clear; waiting for timeout default $default." WARN}
-    $lastBucket=-1
     while($timer.Elapsed.TotalSeconds -lt $Seconds){
-        $remaining=[Math]::Max(0,[int][Math]::Ceiling($Seconds-$timer.Elapsed.TotalSeconds))
-        $bucket=[int][Math]::Ceiling($remaining/5)
-        if($bucket -ne $lastBucket){
-            Write-RunLine ("{0} seconds remaining | default: {1}" -f $remaining,$default)
-            $lastBucket=$bucket
-        }
         if($consoleAvailable){
             try{
                 if([Console]::KeyAvailable){
                     $key=[Console]::ReadKey($true)
                     if($key.KeyChar -in @('y','Y')){Write-RunLine 'Operator selected Yes.';return $true}
                     if($key.KeyChar -in @('n','N')){Write-RunLine 'Operator selected No.';return $false}
-                    Write-RunLine 'Invalid input ignored. Press Y or N; countdown continues.' WARN
+                    # Ignore invalid keys without scrolling or restarting the timeout.
                 }
-            }catch{$consoleAvailable=$false;Write-RunLine "Console input lost; timeout default remains $default." WARN}
+            }catch{
+                $consoleAvailable=$false
+                if($RequireConsoleForYes){Write-RunLine 'Console input lost; signout not approved.' WARN;return $false}
+                Write-RunLine "Console input lost; timeout default remains $default." WARN
+            }
         }
         Start-Sleep -Milliseconds 100
     }
@@ -205,18 +208,14 @@ function Read-WindowsMode {
     $available=Clear-PromptInput
     Write-RunLine 'WINDOWS UPDATE SELECTION (Office will update independently)'
     Write-RunLine '  [1] Updates - normal/security/software updates only'
-    Write-RunLine '  [2] Updates and Drivers - software, drivers and firmware; no feature upgrades'
+    Write-RunLine '  [2] Updates and Drivers - same non-feature scope as option 5'
     Write-RunLine '  [3] Drivers/Firmware only'
-    Write-RunLine '  [4] Feature Update only'
-    Write-RunLine '  [5] Everything (default) - all eligible Windows updates'
-    Write-RunLine 'Select 1, 2, 3, 4, or 5. No valid response after 30 seconds selects Everything.'
+    Write-RunLine '  [4] Feature Update only (separate confirmation required)'
+    Write-RunLine '  [5] All updates (default) - software, drivers and firmware; NO feature upgrades'
+    Write-RunLine 'Select 1, 2, 3, 4, or 5. No valid response after 30 seconds selects All non-feature updates.'
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    if(-not $available){Write-RunLine 'Console input unavailable; waiting for Everything timeout default.' WARN}
-    $last=-1
+    if(-not $available){Write-RunLine 'Console input unavailable; waiting for All non-feature updates timeout default.' WARN}
     while($timer.Elapsed.TotalSeconds -lt 30){
-        $remaining=[int][Math]::Ceiling(30-$timer.Elapsed.TotalSeconds)
-        $bucket=[int][Math]::Ceiling($remaining/5)
-        if($bucket -ne $last){Write-RunLine "$remaining seconds remaining | default: Everything";$last=$bucket}
         if($available){
             try{
                 if([Console]::KeyAvailable){
@@ -227,14 +226,14 @@ function Read-WindowsMode {
                         '3' {return 'DriversOnly'}
                         '4' {return 'FeatureOnly'}
                         '5' {return 'All'}
-                        default {Write-RunLine 'Invalid input ignored. Enter a number from 1 through 5; countdown continues.' WARN}
+                        default {}
                     }
                 }
-            }catch{$available=$false;Write-RunLine 'Console input lost; timeout default remains Everything.' WARN}
+            }catch{$available=$false;Write-RunLine 'Console input lost; timeout default remains All non-feature updates.' WARN}
         }
         Start-Sleep -Milliseconds 100
     }
-    Write-RunLine 'No valid response: Everything selected by timeout.'
+    Write-RunLine 'No valid response: All non-feature updates selected by timeout.'
     return 'All'
 }
 function Request-DeferralOverride {
@@ -318,62 +317,57 @@ function Get-SessionKey {
     return ('{0}|{1}|{2}|{3}' -f $Session.Id,$Session.Domain,$Session.User,$Session.LogonFileTime)
 }
 function Invoke-OptionalSignOut {
-    if($NoSignOutPrompt){$state.SignOut='PromptSuppressed';return}
-    try{$sessions=@(Get-InteractiveSessionSnapshot)}
+    try{$assessment=Get-MaintenanceSessionAssessment;$state.SessionAssessment=$assessment;$sessions=@($assessment.Sessions)}
     catch{$state.SignOut='SessionCheckFailed';Write-RunLine ("Cannot verify user sessions; no signout: "+$_.Exception.Message) WARN;return}
     if(-not $sessions.Count){$state.SignOut='NoUsers';Write-RunLine 'No interactive user sessions detected.' OK;return}
-    foreach($s in $sessions){Write-RunLine ("Logged-on session: {0}\{1} | ID {2} | state {3} | idle {4:N1} min" -f $s.Domain,$s.User,$s.Id,$s.State,$s.IdleMinutes)}
+    foreach($s in $sessions){
+        $away=if($s.AwayMinutes -ge 0){'{0:N1} hours' -f ($s.AwayMinutes/60)}else{'unknown'}
+        Write-RunLine ("Session {0}\{1} | {2}/{3} | away {4} | {5}" -f $s.Domain,$s.User,$s.StateName,$s.LockName,$away,$s.ActivityBasis)
+    }
+    if($ScanOnly -or $NoSignOutPrompt){$state.SignOut='PromptSuppressed';return}
+    if($assessment.Conflicts.Count){$state.SignOut='ConflictingSessionEvidence';Write-RunLine ('Session inventory conflict; no signout: '+($assessment.Conflicts -join '; ')) WARN;return}
     if($sessions.Count -ne 1){$state.SignOut='MultipleSessions';Write-RunLine 'Multiple sessions detected; no automatic selection or bulk signout.' WARN;return}
     $target=$sessions[0]
-    if($target.Id -eq (Get-Process -Id $PID).SessionId -or $target.LogonFileTime -le 0){
-        $state.SignOut='ExecutingSessionOrUnverifiedIdentity'
-        Write-RunLine 'Cannot safely sign out the session hosting this script, or its logon identity is unverified. Use a SYSTEM/RMM console.' WARN
-        return
-    }
-    Write-RunLine 'WARNING: The user will receive NO signout warning. Signing out closes their session and may lose unsaved work. Confirm authorization and that work is saved before proceeding.' WARN
-    if(-not (Read-TimedChoice ("Sign out {0}\{1} (session {2})? (y/N)" -f $target.Domain,$target.User,$target.Id) $false)){
-        $state.SignOut='Declined';return
-    }
+    if($target.Id -eq (Get-Process -Id $PID).SessionId -or $target.LogonFileTime -le 0){$state.SignOut='ExecutingSessionOrUnverifiedIdentity';Write-RunLine 'Cannot safely sign out executing or unverified session. Use a SYSTEM/RMM console.' WARN;return}
+    $defaultYes=[bool]$target.DefaultYes
+    $state.SignOutDefaultYes=$defaultYes
+    $choice=if($defaultYes){'(Y/n)'}else{'(y/N)'}
+    Write-RunLine 'WARNING: Signout occurs before the update audit, sends no user warning, and may lose unsaved work.' WARN
+    if(-not (Read-TimedChoice ("Sign out {0}\{1}? {2}" -f $target.Domain,$target.User,$choice) $defaultYes 30 -RequireConsoleForYes)){$state.SignOut='Declined';return}
+    $timeoutApproval=$script:TimedChoiceTimedOut
     $approvedKey=Get-SessionKey $target
-    Write-RunLine 'Signout approved. ADMIN CONSOLE ONLY: 30-second countdown; press N or Esc to cancel. No user notification will be sent.' WARN
+    Write-RunLine 'Signout approved. 30-second cancellation window; press N or Esc to cancel. No user popup.' WARN
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    $last=-1
     while($timer.Elapsed.TotalSeconds -lt 30){
-        $remaining=[int][Math]::Ceiling(30-$timer.Elapsed.TotalSeconds)
-        $bucket=[int][Math]::Ceiling($remaining/5)
-        if($bucket -ne $last){Write-RunLine "Signout in $remaining seconds." WARN;$last=$bucket}
         try{
             if([Console]::KeyAvailable){
                 $key=[Console]::ReadKey($true)
-                if($key.Key -in @('N','Escape')){
-                    $state.SignOut='Cancelled';Write-RunLine 'Signout cancelled by technician.' WARN
-                    return
-                }
+                if($key.Key -in @('N','Escape')){$state.SignOut='Cancelled';Write-RunLine 'Signout cancelled by technician.' WARN;return}
             }
-        }catch{
-            $state.SignOut='CancellationInputLost'
-            Write-RunLine 'Cancellation input unavailable; signout cancelled for safety.' WARN
-            return
-        }
+        }catch{$state.SignOut='CancellationInputLost';Write-RunLine 'Cancellation input unavailable; signout cancelled.' WARN;return}
         Start-Sleep -Milliseconds 250
     }
-    try{$current=@(Get-InteractiveSessionSnapshot)}
+    try{$fresh=Get-MaintenanceSessionAssessment;$current=@($fresh.Sessions)}
     catch{$state.SignOut='FinalSessionCheckFailed';Write-RunLine 'Final session check failed; signout cancelled.' WARN;return}
-    if($current.Count -ne 1 -or (Get-SessionKey $current[0]) -ne $approvedKey){
-        $state.SignOut='SessionChanged';Write-RunLine 'Session identity changed during countdown; signout cancelled.' WARN;return
+    if($fresh.Conflicts.Count -or $current.Count -ne 1 -or (Get-SessionKey $current[0]) -ne $approvedKey){
+        $state.SignOut='SessionChanged';Write-RunLine 'Session identity or inventory changed; signout cancelled.' WARN;return
+    }
+    $s=$current[0]
+    if($s.State -ne $target.State -or $s.LockFlag -ne $target.LockFlag -or $s.ConnectFileTime -ne $target.ConnectFileTime -or $s.DisconnectFileTime -ne $target.DisconnectFileTime -or $s.LastInputFileTime -ne $target.LastInputFileTime -or ($timeoutApproval -and -not $s.DefaultYes)){
+        $state.SignOut='ActivityChanged';Write-RunLine 'Session activity/state changed or timeout eligibility no longer verified; signout cancelled.' WARN;return
     }
     $output=& "$env:SystemRoot\System32\logoff.exe" "$($target.Id)" 2>&1
     $code=$LASTEXITCODE
     foreach($line in $output){Write-RunLine ([string]$line)}
     if($code -ne 0){$state.SignOut='LogoffFailed';Add-RunError "logoff.exe returned $code.";return}
     $state.SignOut='LogoffRequested'
-    Write-RunLine 'Windows accepted the signout request; checking session state.'
     Start-Sleep -Seconds 5
     try{
-        if(@(Get-InteractiveSessionSnapshot).Count -eq 0){$state.SignOut='NoUsersAfterLogoff';Write-RunLine 'No interactive sessions remain.' OK}
-        else{Write-RunLine 'A user session remains or a new user logged on. Office still runs non-forced.' WARN}
+        if(@(Get-InteractiveSessionSnapshot).Count -eq 0){$state.SignOut='NoUsersAfterLogoff';Write-RunLine 'Signout verified; no interactive sessions remain.' OK}
+        else{Write-RunLine 'A user session remains or a new user logged on. Office remains non-forced.' WARN}
     }catch{Write-RunLine 'Post-signout session verification unavailable.' WARN}
 }
+
 function Invoke-MaintenancePowerCfg {
     param([string[]]$Arguments)
     $ErrorActionPreference='Continue'
@@ -716,7 +710,8 @@ function Show-CombinedSummary {
         if($w.InstallBlockedReason){Write-RunLine ("Windows blocker: "+$w.InstallBlockedReason) WARN}
         Write-RunLine ("Windows result code: {0} | report: {1}" -f $w.StatusCode,$w.JsonFile)
     }else{
-        if($state.UpdateApproved){Write-RunLine 'Windows: result unavailable.' WARN}
+        if($state.WindowsMode -eq 'None'){Write-RunLine 'Windows: feature-only selection declined; Windows installation skipped.'}
+        elseif($state.UpdateApproved){Write-RunLine 'Windows: result unavailable.' WARN}
         if($state.Audit -and $state.Audit.DeferredUpdates.Count){
             Write-RunLine ("Policy deferred at audit: "+$state.Audit.DeferredUpdates.Count) WARN
             foreach($entry in $state.Audit.DeferredUpdates){
@@ -732,6 +727,7 @@ function Show-CombinedSummary {
         Write-RunLine ("Office detail: "+$o.Detail)
     }elseif($state.UpdateApproved){Write-RunLine 'Office: result unavailable.' WARN}
     Write-RunLine ("Windows mode: "+$state.WindowsMode)
+    Write-RunLine ("Feature update approved: "+$state.FeatureUpdateApproved)
     Write-RunLine ("Deferral override approved: "+$state.DeferralOverride)
     Write-RunLine ("Signout: "+$state.SignOut)
     Write-RunLine ("Power restoration: "+$state.PowerRestoration)
@@ -766,6 +762,9 @@ try{
     if(-not $ScanOnly){Set-MaintenanceACPower}
     Initialize-Dependencies
     . $script:dependencyPaths['Get-InteractiveSessionSnapshot.ps1']
+    try{Invoke-OptionalSignOut}
+    catch{$state.SignOut='SignOutError';Add-RunError ("Session assessment/signout failed: "+$_.Exception.Message)}
+    Save-CombinedReport
     Start-Worker 'Audit' $script:dependencyPaths['Get-MissingWindowsUpdates.ps1'] @{PassThru=$true}
     Wait-Workers @('Audit')
     if($results.ContainsKey('Audit')){$state.Audit=$results['Audit']}
@@ -778,11 +777,16 @@ try{
         try{Clear-PriorWorkflowRestart;$priorTaskClear=$true}
         catch{$state.Reboot='PriorTaskRemovalUnverified';Add-RunError ("Could not verify removal of previous reboot task; no new reboot will be scheduled: "+$_.Exception.Message)}
         $state.WindowsMode=Read-WindowsMode
-        Request-DeferralOverride
+        if($state.WindowsMode -eq 'FeatureOnly'){
+            $state.FeatureUpdateApproved=Read-TimedChoice 'Install Windows FEATURE UPDATE as a separate operation? (y/N)' $false 30 -RedWarning
+            if(-not $state.FeatureUpdateApproved){
+                $state.WindowsMode='None'
+                Write-RunLine 'Feature update not approved; no Windows updates will be installed. Office remains independent.' WARN
+            }
+        }
+        if($state.WindowsMode -ne 'None'){Request-DeferralOverride}
         $engineMode=$state.WindowsMode
         Write-RunLine ("Selected Windows mode: "+$state.WindowsMode+"; Office updates enabled.")
-        try{Invoke-OptionalSignOut}
-        catch{$state.SignOut='SignOutError';Add-RunError ("Signout failed; continuing with non-forced updates: "+$_.Exception.Message)}
         Save-CombinedReport
         # Both workers launch before waiting. The Office worker cannot close apps and
         # the Windows worker cannot initiate a restart.
@@ -791,10 +795,10 @@ try{
             Start-Worker 'Office' $script:dependencyPaths['Install-OfficeUpdates.ps1'] @{NoForceAppShutdown=$true;TimeoutMinutes=$OfficeTimeoutMinutes;LogDirectory=$logDir}
             $running+='Office'
         }catch{Add-RunError ("Office worker launch failed: "+$_.Exception.Message)}
-        try{
+        if($engineMode -ne 'None'){try{
             Start-Worker 'Windows' $script:dependencyPaths['Invoke-WindowsUpdateEngine.ps1'] @{Mode=$engineMode;OverrideDeferrals=$state.DeferralOverride;LogDirectory=$logDir;NoRebootPrompt=$true;NoAutoReboot=$true;FeatureTitle=$FeatureTitle}
             $running+='Windows'
-        }catch{Add-RunError ("Windows worker launch failed: "+$_.Exception.Message)}
+        }catch{Add-RunError ("Windows worker launch failed: "+$_.Exception.Message)}}
         if($running.Count){Wait-Workers $running}
         if($results.ContainsKey('Windows')){
             $state.Windows=$results['Windows']
@@ -809,7 +813,7 @@ try{
         }
         Save-CombinedReport
         $maintenanceFinalized=$true
-    }else{Write-RunLine 'Updates declined; temporary power changes will be restored. No signout or reboot scheduled.'}
+    }else{Write-RunLine 'Updates declined; temporary power changes will be restored. No new reboot scheduled.'}
 }catch{
     try{Add-RunError ("Workflow failure: "+$_.Exception.Message+" | "+$_.ScriptStackTrace)}
     catch{Write-Host ("Workflow/logging failure: "+$_.Exception.Message) -ForegroundColor Red}
