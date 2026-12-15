@@ -2,7 +2,7 @@
 
 Modular PowerShell tools for auditing and installing Windows and Microsoft Office Click-to-Run updates on Windows workstations.
 
-**Version 2.0.2 — initial public source release.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
+**Version 2.0.3.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
 
 ## Quick start
 
@@ -34,9 +34,9 @@ For an audit-only remote run, append -ScanOnly to the command. For controlled pr
 2. Prompt to install updates (Y/n). No response after five minutes selects All.
 3. If explicitly approved, offer three Windows update modes: All, Software/security only, or Feature only. Enter or a five-minute timeout selects All. Office updates proceed regardless of Windows mode.
 4. If a single verified interactive session exists, offer an optional signout (y/N). No response after five minutes declines. An approved signout provides a separate five-minute warning and cancellation period. The executing session is never selected for signout.
-5. Change the active power plan's plugged-in settings: automatic sleep Never, automatic hibernate Never, lid-close action Do nothing. Battery settings, the Hibernate feature and Fast Startup remain unchanged. These AC settings persist after reboot.
+5. Change the active power plan's plugged-in settings: automatic sleep Never, automatic hibernate Never, lid-close action Do nothing. Use High Performance on AC-powered systems confirmed to have no battery; otherwise set AC Best Performance mode (Windows 11) or AC minimum/maximum CPU performance to 100% as a fallback. Battery settings, the Hibernate feature and Fast Startup remain unchanged. These AC settings persist after reboot.
 6. Start Windows and Office workers concurrently. No forced process termination or forced Office application shutdown. Windows respects the configured update source and stops at reboot boundaries. Office respects its configured channel, version and management policies.
-7. Summarize installed, failed, deferred and unverified results. Schedule a one-time non-forced reboot at 20:05 PC-local time or later. A busy installer or open application can prevent the restart. No daytime catch-up.
+7. Summarize installed, failed, deferred and unverified results. Schedule a one-time non-forced reboot at 20:05 PC-local time or later only if affirmative Windows reboot evidence exists. Updates installed or an Office application restart alone do not justify rebooting. Check Windows Update Agent, registry indicators and Configuration Manager (if installed); recheck at task execution and skip if the computer already rebooted or evidence cleared (except an explicit same-boot WUA per-update restart result). A busy installer or open application can prevent the restart. No daytime catch-up.
 
 Keep laptops plugged in during maintenance. Power policies, Modern Standby, firmware and critical battery actions may override the AC settings. An older script that disabled hibernation or changed battery settings will not have those settings restored automatically.
 

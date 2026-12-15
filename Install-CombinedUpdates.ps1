@@ -15,11 +15,14 @@
     Windows uses the configured source and selected mode, and honors reboot boundaries.
     Office respects channel/source/target policy; an open Office app may defer completion.
     On AC power only, the active plan is configured to never automatically sleep or hibernate,
-    and closing the lid is configured to do nothing. Battery settings and the system-wide
-    hibernation feature are left unchanged.
+    and closing the lid is configured to do nothing. Select High Performance on AC-powered
+    systems without a battery, otherwise set AC Best Performance or AC processor performance.
+    Battery settings and the system-wide hibernation feature are left unchanged.
     After patch attempts, schedules one non-forced restart at 20:05 local or at least five minutes
     later if it is already after 20:05. If that would cross midnight, schedules the next evening.
-    Reboot is attempted even if no updates were installed. No daytime catch-up or forced app closure.
+    Reboot is scheduled only with affirmative Windows restart evidence, even if no updates installed.
+    Installed updates or an Office application restart alone do not justify a Windows reboot.
+    Recheck evidence and boot identity at task execution. No daytime catch-up or forced app closure.
     The scheduled action skips if WUA is busy or the combined workflow is still active.
     Group Policy, critical battery thresholds, firmware and Modern Standby may override power settings.
     Logs and reports default to C:\UpdateLogs. Never changes update policy or exits the calling console.
@@ -42,7 +45,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.2. Test on a representative workstation before fleet deployment.
+    Version 2.0.3. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -62,9 +65,10 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.2'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.3'; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
+    RebootEvidence=@(); RebootCheckErrors=@(); WindowsUpdateRequestedRestart=$false; RebootBootMarker=$null
     LogFile=$logPath; JsonFile=$jsonPath; CompletedLocal=$null
 }
 $results=@{}
@@ -335,6 +339,62 @@ function Invoke-OptionalSignOut {
         else{Write-RunLine 'A user session remains or a new user logged on. Office still runs non-forced.' WARN}
     }catch{Write-RunLine 'Post-signout session verification unavailable.' WARN}
 }
+function Set-ACPerformancePreference {
+    param([string]$Scheme)
+    $powercfg="$env:SystemRoot\System32\powercfg.exe"
+    $high='8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+    try{
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $status=[System.Windows.Forms.SystemInformation]::PowerStatus
+        $noBattery=($status.BatteryChargeStatus -ne [System.Windows.Forms.BatteryChargeStatus]::Unknown -and ($status.BatteryChargeStatus -band [System.Windows.Forms.BatteryChargeStatus]::NoSystemBattery))
+        if($noBattery -and $status.PowerLineStatus -eq [System.Windows.Forms.PowerLineStatus]::Online){
+            $list=& $powercfg /list 2>&1
+            $listCode=$LASTEXITCODE
+            if($listCode -eq 0 -and ($list -join ' ') -match [regex]::Escape($high)){
+                $out=& $powercfg /setactive $high 2>&1
+                $code=$LASTEXITCODE
+                foreach($line in $out){Write-RunLine ([string]$line)}
+                $state.PowerChanges+= [pscustomobject]@{Setting='High Performance power plan (no system battery)';Scheme=$high;PowerSource='AC';ExitCode=$code}
+                if($code -eq 0){Write-RunLine 'High Performance power plan activated on AC-powered system without a battery.' OK;return $high}
+                Write-RunLine "High Performance plan could not be activated (exit $code); using AC-only performance preference instead." WARN
+            }else{Write-RunLine 'High Performance plan not exposed; using AC-only performance preference instead.' WARN}
+        }
+    }catch{Write-RunLine ("Power-source inventory unavailable; preserving active plan: "+$_.Exception.Message) WARN}
+    # A full plan switch on a laptop would replace its DC settings.
+    try{
+        if(-not ('UpdateTools.ACPowerMode' -as [type])){
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace UpdateTools {
+    public static class ACPowerMode {
+        [DllImport("powrprof.dll", ExactSpelling=true)]
+        public static extern uint PowerSetUserConfiguredACPowerMode(ref Guid mode);
+    }
+}
+'@ -ErrorAction Stop
+        }
+        $mode=[guid]'ded574b5-45a0-4f42-8737-46345c09c238'
+        $code=[UpdateTools.ACPowerMode]::PowerSetUserConfiguredACPowerMode([ref]$mode)
+        $state.PowerChanges+= [pscustomobject]@{Setting='AC Best Performance power mode';Scheme=$Scheme;PowerSource='AC';ExitCode=$code}
+        if($code -eq 0){Write-RunLine 'AC Best Performance power mode configured; DC mode unchanged.' OK;return $Scheme}
+        Write-RunLine "AC Best Performance power mode unavailable (code $code); using AC processor settings." WARN
+    }catch{Write-RunLine ("AC performance mode unavailable; using AC processor settings: "+$_.Exception.Message) WARN}
+    $processor='54533251-82be-4824-96c1-47b60b740d00'
+    foreach($setting in @(
+        @{Label='AC minimum processor performance (100%)';Guid='893dee8e-2bef-41e0-89c6-b55d0929964c'},
+        @{Label='AC maximum processor performance (100%)';Guid='bc5038f7-23e0-4960-96da-33abaf5935ec'}
+    )){
+        $out=& $powercfg /setacvalueindex $Scheme $processor $setting.Guid 100 2>&1
+        $code=$LASTEXITCODE
+        foreach($line in $out){Write-RunLine ([string]$line)}
+        $state.PowerChanges+= [pscustomobject]@{Setting=$setting.Label;Scheme=$Scheme;PowerSource='AC';Value=100;ExitCode=$code}
+        if($code -eq 0){Write-RunLine "$($setting.Label): command succeeded." OK}
+        else{Add-RunError "$($setting.Label): powercfg returned $code."}
+    }
+    return $Scheme
+}
+
 function Set-MaintenanceACPower {
     Write-RunLine 'ADVISORY: Configuring the active power plan to remain awake while plugged in. AC sleep and hibernate timeouts will be set to Never, and AC lid-close action to Do nothing. Battery settings and the hibernation feature will not be changed. These AC settings persist.' WARN
     $powercfg="$env:SystemRoot\System32\powercfg.exe"
@@ -344,6 +404,7 @@ function Set-MaintenanceACPower {
     foreach($line in $activeOutput){Write-RunLine ([string]$line)}
     $scheme=[regex]::Match(($activeOutput -join ' '),'(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b').Value
     if($activeCode -ne 0 -or -not $scheme){throw "Cannot identify the active power scheme (powercfg exit $activeCode). No power settings changed."}
+    $scheme=Set-ACPerformancePreference $scheme
     # Explicit power setting GUIDs; /setacvalueindex only changes AC settings.
     $sleepSubgroup='238c9fa8-0aad-41ed-83f4-97be242c8f20'
     $buttonsSubgroup='4f971e89-eebd-4455-a8de-9e59040e7347'
@@ -377,6 +438,87 @@ function Set-MaintenanceACPower {
     Write-RunLine 'Keep the PC plugged in for maintenance. Group Policy, Modern Standby, firmware, battery protection and manual sleep or hibernation can still interrupt maintenance.' WARN
 }
 
+function Get-RestartEvidence {
+    $reasons=@();$errors=@()
+    $wu='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update'
+    $cbs='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+    $sm='HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+    foreach($entry in @(
+        @{Path=($wu+'\RebootRequired');Label='Windows Update registry RebootRequired'},
+        @{Path=($cbs+'\RebootPending');Label='CBS RebootPending'},
+        @{Path=($cbs+'\RebootInProgress');Label='CBS RebootInProgress'}
+    )){
+        try{if(Test-Path -LiteralPath $entry.Path -ErrorAction Stop){$reasons+=$entry.Label}}
+        catch{$errors+=($entry.Label+': '+$_.Exception.Message)}
+    }
+    try{
+        $p=Get-ItemProperty -LiteralPath $sm -ErrorAction Stop
+        foreach($name in @('PendingFileRenameOperations','PendingFileRenameOperations2')){
+            if(@($p.$name | Where-Object {-not [string]::IsNullOrWhiteSpace([string]$_)}).Count){$reasons+=$name}
+        }
+    }catch{$errors+=('Session Manager: '+$_.Exception.Message)}
+    try{
+        $p='HKLM:\SOFTWARE\Microsoft\Updates'
+        if(Test-Path -LiteralPath $p -ErrorAction Stop){
+            $v=(Get-ItemProperty -LiteralPath $p -ErrorAction Stop).UpdateExeVolatile
+            if($null -ne $v -and [int]$v -ne 0){$reasons+='UpdateExeVolatile'}
+        }
+    }catch{$errors+=('UpdateExeVolatile: '+$_.Exception.Message)}
+    try{
+        $active=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName' -ErrorAction Stop).ComputerName
+        $configured=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -ErrorAction Stop).ComputerName
+        if($active -and $configured -and $active -ne $configured){$reasons+='Pending computer rename'}
+    }catch{$errors+=('Computer rename: '+$_.Exception.Message)}
+    try{
+        $netlogon=Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon' -ErrorAction Stop
+        if($null -ne $netlogon.JoinDomain -or $null -ne $netlogon.AvoidSpnSet){$reasons+='Pending domain join (Netlogon)'}
+    }catch{$errors+=('Netlogon: '+$_.Exception.Message)}
+    try{
+        $system=New-Object -ComObject Microsoft.Update.SystemInfo
+        if($system.RebootRequired){$reasons+='Windows Update Agent RebootRequired'}
+        $session=New-Object -ComObject Microsoft.Update.Session
+        if($session.CreateUpdateInstaller().RebootRequiredBeforeInstallation){$reasons+='Windows Update installer requires reboot before installation'}
+    }catch{$errors+=('Windows Update Agent: '+$_.Exception.Message)}
+    try{
+        if(Get-Service -Name CcmExec -ErrorAction SilentlyContinue){
+            $ccm=Invoke-CimMethod -Namespace 'root\ccm\ClientSDK' -ClassName CCM_ClientUtilities -MethodName DetermineIfRebootPending -ErrorAction Stop
+            if($ccm.ReturnValue -ne 0){$errors+=("Configuration Manager return value: "+$ccm.ReturnValue)}
+            elseif($ccm.RebootPending -or $ccm.IsHardRebootPending){$reasons+='Configuration Manager client reboot pending'}
+        }
+    }catch{$errors+=('Configuration Manager: '+$_.Exception.Message)}
+    [pscustomobject]@{Reasons=@($reasons|Sort-Object -Unique);Errors=@($errors)}
+}
+function Get-BootMarker {
+    $boot=(Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+    if(-not $boot){throw 'LastBootUpTime unavailable.'}
+    return ([datetime]$boot).ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)
+}
+function Set-RestartDecision {
+    $evidence=Get-RestartEvidence
+    $explicit=@($state.Windows.UpdateInventory | Where-Object {$_.RebootRequired -eq $true})
+    $state.RebootEvidence=@($evidence.Reasons)
+    $state.RebootCheckErrors=@($evidence.Errors)
+    $state.WindowsUpdateRequestedRestart=($explicit.Count -gt 0)
+    if($state.WindowsUpdateRequestedRestart){$state.RebootEvidence+= 'Windows Update installation result explicitly requires reboot'}
+    foreach($reason in $state.RebootEvidence){Write-RunLine ("Reboot evidence: "+$reason) WARN}
+    foreach($err in $state.RebootCheckErrors){Write-RunLine ("Reboot check incomplete: "+$err) WARN}
+    $winInstalled=if($state.Windows){[int]$state.Windows.Installed}else{0}
+    $officeChanged=($state.Office -and $state.Office.UpdateRequested -and $state.Office.UpdateCompletionVerified -and $state.Office.BeforeBuild -and $state.Office.AfterBuild -and $state.Office.BeforeBuild -ne $state.Office.AfterBuild)
+    Write-RunLine ("Reboot assessment: Windows installed={0}; Office build change verified={1}; positive reboot evidence={2}" -f $winInstalled,[bool]$officeChanged,$state.RebootEvidence.Count)
+    if($state.Office -and $state.Office.ApplicationRestartMayBeNeeded){
+        Write-RunLine 'Office may need an application restart; this alone is not a Windows reboot requirement.' WARN
+    }
+    if(-not $state.RebootEvidence.Count){
+        $state.Reboot=if($evidence.Errors.Count){'NotScheduledNoVerifiedRequirement'}else{'NotRequired'}
+        Write-RunLine 'No affirmative Windows restart requirement found. No automatic reboot will be scheduled.' OK
+        $existing=Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+        if($existing){Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false -ErrorAction Stop;Write-RunLine 'Removed previous workflow reboot task.'}
+        return
+    }
+    $state.RebootBootMarker=Get-BootMarker
+    Register-EveningRestart
+}
+
 function Register-EveningRestart {
     $now=Get-Date
     $at=$now.Date.AddHours(20).AddMinutes(5)
@@ -389,6 +531,7 @@ function Register-EveningRestart {
 $ErrorActionPreference='Stop'
 $log='__REBOOT_LOG__'
 function Note([string]$m){Add-Content -LiteralPath $log -Encoding UTF8 -Value ("{0:o} {1}" -f (Get-Date),$m)}
+__REBOOT_FUNCTIONS__
 $m=$null;$owned=$false
 try{
     if((Get-Date).Hour -lt 20){Note 'Skipped: outside the evening reboot window.';exit 2}
@@ -397,6 +540,12 @@ try{
     if(-not $owned){Note 'Skipped: combined update workflow is still running.';exit 2}
     $wua=New-Object -ComObject Microsoft.Update.Session
     if($wua.CreateUpdateInstaller().IsBusy){Note 'Skipped: Windows Update installer busy.';exit 2}
+    if((Get-BootMarker) -ne '__BOOT_MARKER__'){Note 'Skipped: Windows has already restarted since scheduling.';exit 0}
+    $evidence=Get-RestartEvidence
+    foreach($err in $evidence.Errors){Note ('Reboot check incomplete: '+$err)}
+    $explicit=__EXPLICIT_WUA__
+    if(-not $evidence.Reasons.Count -and -not $explicit){Note 'Skipped: no longer any affirmative Windows reboot requirement.';exit 0}
+    Note ('Reboot reasons: '+($evidence.Reasons -join '; ')+'; same-boot update result='+$explicit)
     Note 'Requesting normal restart without forced closure. Open applications may block the reboot.'
     $output=& "$env:SystemRoot\System32\shutdown.exe" /r /t 0 2>&1
     $code=$LASTEXITCODE
@@ -408,6 +557,9 @@ finally{if($owned -and $m){$m.ReleaseMutex()};if($m){$m.Dispose()}}
 '@
     $rebootLog=Join-Path $logDir 'CombinedUpdates-Reboot.log'
     $taskBody=$taskBody.Replace('__REBOOT_LOG__',$rebootLog.Replace("'","''"))
+    $functions='function Get-RestartEvidence {'+[Environment]::NewLine+(Get-Command Get-RestartEvidence -CommandType Function).Definition+[Environment]::NewLine+'}'+[Environment]::NewLine+'function Get-BootMarker {'+[Environment]::NewLine+(Get-Command Get-BootMarker -CommandType Function).Definition+[Environment]::NewLine+'}'
+    $taskBody=$taskBody.Replace('__REBOOT_FUNCTIONS__',$functions).Replace('__BOOT_MARKER__',$state.RebootBootMarker)
+    $taskBody=$taskBody.Replace('__EXPLICIT_WUA__',$(if($state.WindowsUpdateRequestedRestart){'$true'}else{'$false'}))
     $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($taskBody))
     $action=New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -EncodedCommand $encoded"
     $trigger=New-ScheduledTaskTrigger -Once -At $at
@@ -465,7 +617,8 @@ function Show-CombinedSummary {
     foreach($err in $state.Errors){Write-RunLine ("Workflow issue: "+$err) ERROR}
     Write-RunLine ("Logs: "+$logPath)
     Write-RunLine ("Report: "+$jsonPath)
-    Write-RunLine 'Rerun after reboot to verify remaining Windows/Office updates.'
+    if($state.Reboot -eq 'Scheduled'){Write-RunLine 'Rerun after reboot to verify remaining Windows/Office updates.'}
+    elseif($state.UpdateApproved){Write-RunLine 'Rerun the audit to verify remaining updates as needed.'}
     Write-RunLine ('='*66)
 }
 
@@ -530,9 +683,8 @@ try{
         }
         Save-CombinedReport
         if($NoScheduledReboot){$state.Reboot='SuppressedBySwitch';Write-RunLine 'Restart scheduling suppressed; existing scheduled tasks are not changed.' WARN}
-        elseif($running.Count -eq 0){$state.Reboot='NotScheduledNoWorkerStarted';Write-RunLine 'No update workers started; not scheduling reboot.' WARN}
         else{
-            try{Register-EveningRestart}
+            try{Set-RestartDecision}
             catch{$state.Reboot='ScheduleFailed';Add-RunError ("Reboot scheduling failed: "+$_.Exception.Message)}
         }
     }else{Write-RunLine 'Updates declined; no power changes, signout or reboot scheduled.'}
