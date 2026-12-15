@@ -8,7 +8,9 @@
     Audit first; Y/Enter approves patching, then choose All, SoftwareOnly or FeatureOnly.
     No answer to approval within 30 seconds approves All directly; menu timeout also selects All.
     Office updates are independent of the Windows menu selection.
-    Logoff is separately opt-in (y/N), then gives a 30-second warning and cancellation period.
+    Logoff is separately opt-in (y/N), then gives a 30-second ADMIN CONSOLE ONLY cancellation period.
+    No script-generated notifications are sent to user sessions. Explicit signout can lose unsaved work.
+    Native Windows, Office, and driver UI is outside the script's full control; no notification policy is changed.
     Only one verified interactive session can be logged off; never log off the executing session.
     Office always uses forceappshutdown=false; there is no direct process termination.
     Windows Update and Office Click-to-Run run in isolated PowerShell background jobs.
@@ -19,7 +21,7 @@
     systems without a battery, otherwise set AC Best Performance or AC processor performance.
     Battery settings and the system-wide hibernation feature are left unchanged.
     After patch attempts, schedules one non-forced restart at 20:00:30 local or at least 30 seconds
-    later if it is already after 20:05. If that would cross midnight, schedules the next evening.
+    later if it is already after 20:00:30. If that would cross midnight, schedules the next evening.
     Reboot is scheduled only with affirmative Windows restart evidence, even if no updates installed.
     Installed updates or an Office application restart alone do not justify a Windows reboot.
     Recheck evidence and boot identity at task execution. No daytime catch-up or forced app closure.
@@ -45,7 +47,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.5. Test on a representative workstation before fleet deployment.
+    Version 2.0.6. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -65,7 +67,7 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.5'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.6'; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
     RebootEvidence=@(); RebootCheckErrors=@(); WindowsUpdateRequestedRestart=$false; RebootBootMarker=$null
@@ -290,17 +292,12 @@ function Invoke-OptionalSignOut {
         Write-RunLine 'Cannot safely sign out the session hosting this script, or its logon identity is unverified. Use a SYSTEM/RMM console.' WARN
         return
     }
-    Write-RunLine 'Signout closes the selected user session and may lose unsaved work. Confirm authorization before proceeding.' WARN
+    Write-RunLine 'WARNING: The user will receive NO signout warning. Signing out closes their session and may lose unsaved work. Confirm authorization and that work is saved before proceeding.' WARN
     if(-not (Read-TimedChoice ("Sign out {0}\{1} (session {2})? (y/N)" -f $target.Domain,$target.User,$target.Id) $false)){
         $state.SignOut='Declined';return
     }
     $approvedKey=Get-SessionKey $target
-    $notice='IT maintenance: your Windows session will be signed out in 30 seconds. Save your work now.'
-    $msgOutput=& "$env:SystemRoot\System32\msg.exe" "$($target.Id)" /time:30 $notice 2>&1
-    $msgCode=$LASTEXITCODE
-    foreach($line in $msgOutput){Write-RunLine ([string]$line)}
-    if($msgCode -ne 0){$state.SignOut='WarningDeliveryFailed';Write-RunLine "User warning failed (msg.exe $msgCode); signout cancelled." WARN;return}
-    Write-RunLine 'Signout approved. 30-second countdown started; press N or Esc to cancel.' WARN
+    Write-RunLine 'Signout approved. ADMIN CONSOLE ONLY: 30-second countdown; press N or Esc to cancel. No user notification will be sent.' WARN
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $last=-1
     while($timer.Elapsed.TotalSeconds -lt 30){
@@ -312,7 +309,6 @@ function Invoke-OptionalSignOut {
                 $key=[Console]::ReadKey($true)
                 if($key.Key -in @('N','Escape')){
                     $state.SignOut='Cancelled';Write-RunLine 'Signout cancelled by technician.' WARN
-                    & "$env:SystemRoot\System32\msg.exe" "$($target.Id)" /time:30 'IT maintenance signout cancelled.' 2>&1 | ForEach-Object {Write-RunLine ([string]$_)}
                     return
                 }
             }

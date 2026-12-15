@@ -30,10 +30,9 @@
     Optional wildcard title filter for feature updates (e.g. '*25H2*').
     If multiple feature upgrades are offered, use this to select exactly one.
 .PARAMETER AllowInteractive
-    Allows interactive installation and source prompts. Use only in an attended session.
-    By default, driver/firmware updates marked CanRequestUserInput are still attempted
-    with ForceQuiet=True and AllowSourcePrompts=False. Other update types retain
-    the existing interactive-input restriction. Actual WUA failures are reported.
+    Explicit standalone opt-in to interactive installation and source prompts.
+    By default, all update types marked CanRequestUserInput are skipped to minimize user-visible UI.
+    ForceQuiet=True and AllowSourcePrompts=False are used for unattended installation.
 .PARAMETER LogDirectory
     Text and JSON report directory. Defaults to C:\UpdateLogs.
 .PARAMETER ExitWithCode
@@ -990,15 +989,12 @@ function Install-UpdateBatch {
             continue
         }
         try {
-            # Driver/firmware CanRequestUserInput is advisory, not proof that
-            # unattended installation will fail. Let WUA attempt quiet servicing
-            # and report its real result. Preserve the stricter policy for other kinds.
+            # Do not attempt a package that declares possible user interaction in quiet mode.
             if (-not $AllowInteractive -and $update.InstallationBehavior.CanRequestUserInput) {
-                if ($entry.Kind -eq 'DriverFirmware') {
-                    Write-Log ('ADVISORY [{0}]: CanRequestUserInput=True; attempting quiet installation anyway. WUA will determine the actual result: {1}' -f $entry.Kind,$entry.Title) 'WARN'
-                } else {
-                    throw 'Update may require user input. Use -AllowInteractive in an attended session.'
-                }
+                $script:Failed++
+                Set-UpdateConsoleOutcome -Update $update -Outcome 'Skipped: possible interactive UI'
+                Write-Log ('QUIET MODE SKIP [{0}]: update may request user input: {1}' -f $entry.Kind,$entry.Title) 'WARN'
+                continue
             }
             if (-not $update.EulaAccepted) { $update.AcceptEula() }
             if ($update.IsDownloaded) { [void]$ready.Add($update); Set-UpdateConsoleOutcome -Update $update -Outcome 'Ready' }

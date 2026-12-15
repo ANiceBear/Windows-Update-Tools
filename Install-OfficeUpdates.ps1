@@ -471,7 +471,7 @@ function Invoke-OfficePatch {
     $r.UpdaterArguments="/update user displaylevel=false forceappshutdown=false"
     Write-OfficeLog ('Submitting: {0} {1}' -f $r.UpdaterPath,$r.UpdaterArguments)
     if(-not (Save-Report 'ReadyToSubmit')){Set-Result 'ReportWriteFailed' 1 'Cannot save final pre-update report; update not submitted.';return}
-    $script:client=Start-Process -FilePath $r.UpdaterPath -ArgumentList $r.UpdaterArguments -PassThru -ErrorAction Stop
+    $script:client=Start-Process -FilePath $r.UpdaterPath -ArgumentList $r.UpdaterArguments -WindowStyle Hidden -PassThru -ErrorAction Stop
     $r.UpdateRequested=$true;$r.UpdaterPID=$script:client.Id
     [void](Save-Report 'UpdateSubmitted')
     Section '4 | VERIFY INSTALLED BUILD'
