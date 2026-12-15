@@ -1,1 +1,86 @@
-# Windows-Update-Tools
+# Windows Update Tools
+
+Modular PowerShell tools for auditing and installing Windows and Microsoft Office Click-to-Run updates on Windows workstations.
+
+**Version 2.0.2 — initial public source release.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
+
+## Quick start
+
+Download or clone this repository and keep all five PowerShell files in the same directory. From an elevated Windows PowerShell console in that directory:
+
+```powershell
+.\Install-CombinedUpdates.ps1
+```
+
+### Audit only (no installation, power changes or scheduled reboot)
+
+```powershell
+.\Install-CombinedUpdates.ps1 -ScanOnly
+```
+
+### Remote execution
+
+After reviewing and trusting the source, resolve the current commit once and retrieve the controller and its dependencies from that exact revision. Run the following in elevated Windows PowerShell:
+
+```powershell
+$ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/Windows-Update-Tools/commits/main').sha; $base="https://raw.githubusercontent.com/ANiceBear/Windows-Update-Tools/$ref/"; & ([scriptblock]::Create((Invoke-RestMethod ($base+'Install-CombinedUpdates.ps1')))) -ScriptBaseUri $base
+```
+
+For an audit-only remote run, append -ScanOnly to the command. For controlled production deployments, use an explicitly reviewed, fixed commit SHA instead of resolving the latest main branch. This command executes code with the caller's privileges; commit consistency does not authenticate or validate the safety of newly published code. Never run an unreviewed remote script as administrator. The controller downloads its four dependencies over HTTPS into a restricted local staging directory, checks their PowerShell syntax, and attempts to remove them after completion.
+
+## Workflow
+
+1. Audit missing Windows updates, Office build and channel.
+2. Prompt to install updates (Y/n). No response after five minutes selects All.
+3. If explicitly approved, offer three Windows update modes: All, Software/security only, or Feature only. Enter or a five-minute timeout selects All. Office updates proceed regardless of Windows mode.
+4. If a single verified interactive session exists, offer an optional signout (y/N). No response after five minutes declines. An approved signout provides a separate five-minute warning and cancellation period. The executing session is never selected for signout.
+5. Change the active power plan's plugged-in settings: automatic sleep Never, automatic hibernate Never, lid-close action Do nothing. Battery settings, the Hibernate feature and Fast Startup remain unchanged. These AC settings persist after reboot.
+6. Start Windows and Office workers concurrently. No forced process termination or forced Office application shutdown. Windows respects the configured update source and stops at reboot boundaries. Office respects its configured channel, version and management policies.
+7. Summarize installed, failed, deferred and unverified results. Schedule a one-time non-forced reboot at 20:05 PC-local time or later. A busy installer or open application can prevent the restart. No daytime catch-up.
+
+Keep laptops plugged in during maintenance. Power policies, Modern Standby, firmware and critical battery actions may override the AC settings. An older script that disabled hibernation or changed battery settings will not have those settings restored automatically.
+
+## Files
+
+| File | Responsibility |
+| --- | --- |
+| Install-CombinedUpdates.ps1 | Main controller: prompts, dependency handling, jobs, power settings, reboot, summary |
+| Get-MissingWindowsUpdates.ps1 | Read-only Windows and Office audit |
+| Install-OfficeUpdates.ps1 | Channel-aware Office Click-to-Run update and verification |
+| Invoke-WindowsUpdateEngine.ps1 | Shared Windows Update engine; All, Software, FeatureOnly |
+| Get-InteractiveSessionSnapshot.ps1 | Shared native interactive-session inventory |
+
+No duplicate Windows Update wrapper scripts are required.
+
+## Options
+
+```powershell
+.\Install-CombinedUpdates.ps1 -ScanOnly
+.\Install-CombinedUpdates.ps1 -NoSignOutPrompt
+.\Install-CombinedUpdates.ps1 -NoScheduledReboot
+.\Install-CombinedUpdates.ps1 -LogDirectory 'D:\UpdateLogs'
+.\Install-CombinedUpdates.ps1 -OfficeTimeoutMinutes 60
+.\Install-CombinedUpdates.ps1 -FeatureTitle '*25H2*'
+```
+
+Run the Windows engine directly if needed (use -NoRebootPrompt to suppress its standalone reboot behavior):
+
+```powershell
+.\Invoke-WindowsUpdateEngine.ps1 -Mode All -NoRebootPrompt
+.\Invoke-WindowsUpdateEngine.ps1 -Mode Software -NoRebootPrompt
+.\Invoke-WindowsUpdateEngine.ps1 -Mode FeatureOnly -NoRebootPrompt
+```
+
+Default logs and JSON reports: C:\UpdateLogs. The read-only audit's console output is captured when invoked by the controller. Office MSI/Store servicing, separate OEM update utilities and third-party patching are not included. A reboot boundary may require another update pass. Office servicing may be deferred when applications remain open; a timeout is not proof that servicing stopped.
+
+Cancel the scheduled restart if necessary:
+
+```powershell
+Unregister-ScheduledTask -TaskName 'CombinedUpdates-EveningRestart' -Confirm:$false
+```
+
+## Testing and deployment
+
+Use an isolated workstation or virtual machine to verify the audit, menu defaults, update workers, logging, AC settings, and scheduled reboot before wider deployment. Native console key input is required for interactive choices; unsupported remote consoles use the timeout defaults. Review the logs and repeat the audit after restart.
+
+This project makes persistent system changes when update approval is granted. Back up important data, obtain authorization, and schedule a suitable maintenance window. No warranty or production validation is implied by public availability.

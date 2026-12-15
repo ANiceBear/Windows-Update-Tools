@@ -1,0 +1,566 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Audits and updates Windows and Microsoft Office, then schedules a non-forced evening restart.
+.DESCRIPTION
+    Main controller for separate audit, Office, and Windows Update engines.
+    Run locally, elevated, in 64-bit Windows PowerShell 5.1 or as SYSTEM.
+    Audit first; Y/Enter approves patching, then choose All, SoftwareOnly or FeatureOnly.
+    No answer to approval within 300 seconds approves All directly; menu timeout also selects All.
+    Office updates are independent of the Windows menu selection.
+    Logoff is separately opt-in (y/N), then gives a five-minute warning and cancellation period.
+    Only one verified interactive session can be logged off; never log off the executing session.
+    Office always uses forceappshutdown=false; there is no direct process termination.
+    Windows Update and Office Click-to-Run run in isolated PowerShell background jobs.
+    Windows uses the configured source and selected mode, and honors reboot boundaries.
+    Office respects channel/source/target policy; an open Office app may defer completion.
+    On AC power only, the active plan is configured to never automatically sleep or hibernate,
+    and closing the lid is configured to do nothing. Battery settings and the system-wide
+    hibernation feature are left unchanged.
+    After patch attempts, schedules one non-forced restart at 20:05 local or at least five minutes
+    later if it is already after 20:05. If that would cross midnight, schedules the next evening.
+    Reboot is attempted even if no updates were installed. No daytime catch-up or forced app closure.
+    The scheduled action skips if WUA is busy or the combined workflow is still active.
+    Group Policy, critical battery thresholds, firmware and Modern Standby may override power settings.
+    Logs and reports default to C:\UpdateLogs. Never changes update policy or exits the calling console.
+.PARAMETER ScanOnly
+    Audit only, no prompts, no power changes, no update or restart.
+.PARAMETER FeatureTitle
+    Wildcard filter for choosing a feature upgrade if more than one is offered.
+.PARAMETER OfficeTimeoutMinutes
+    Maximum observation time for Office; a timeout does not stop Office servicing.
+.PARAMETER NoSignOutPrompt
+    Skip the optional signout question for unattended runs.
+.PARAMETER NoScheduledReboot
+    Do not create or change the reboot task (does not cancel an already scheduled task).
+.PARAMETER LogDirectory
+    Directory for every worker report and the combined log (default C:\UpdateLogs).
+.PARAMETER ScriptDirectory
+    Directory containing the worker scripts; defaults to the main script directory.
+.PARAMETER ScriptBaseUri
+    Optional HTTPS base URL for downloading all dependencies into a private staging directory.
+    Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
+    Do not combine with ScriptDirectory.
+.NOTES
+    Version 2.0.2. Test on a representative workstation before fleet deployment.
+#>
+[CmdletBinding()]
+param(
+    [switch]$ScanOnly,
+    [string]$FeatureTitle='*',
+    [ValidateRange(1,120)][int]$OfficeTimeoutMinutes=30,
+    [switch]$NoSignOutPrompt,
+    [switch]$NoScheduledReboot,
+    [string]$LogDirectory='C:\UpdateLogs',
+    [string]$ScriptDirectory=$PSScriptRoot,
+    [uri]$ScriptBaseUri
+)
+$ErrorActionPreference='Stop'
+$stamp='{0:yyyyMMdd-HHmmss-fff}-{1}' -f (Get-Date),$PID
+$logDir=$LogDirectory
+$logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
+$jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
+$taskName='CombinedUpdates-EveningRestart'
+$state=[ordered]@{
+    Computer=$env:COMPUTERNAME; Version='2.0.2'; StartedLocal=(Get-Date).ToString('o')
+    Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
+    Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
+    LogFile=$logPath; JsonFile=$jsonPath; CompletedLocal=$null
+}
+$results=@{}
+$jobs=@{}
+$mutex=$null
+$owned=$false
+$stagingDirectory=$null
+$script:dependencyPaths=@{}
+$script:TimedChoiceTimedOut=$false
+$script:ExplicitScriptDirectory=$PSBoundParameters.ContainsKey('ScriptDirectory')
+
+function Write-RunLine {
+    param([string]$Message,[string]$Level='INFO',[string]$Source='MAIN')
+    $line='{0:yyyy-MM-dd HH:mm:ss} [{1,-7}] [{2,-7}] {3}' -f (Get-Date),$Source,$Level,$Message
+    $color=switch($Level){'ERROR'{'Red'} 'WARN'{'Yellow'} 'OK'{'Green'} default{'Gray'}}
+    Write-Host $line -ForegroundColor $color
+    Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8 -ErrorAction Stop
+}
+function Add-RunError {
+    param([string]$Message)
+    $state.Errors+= $Message
+    Write-RunLine $Message ERROR
+}
+function Save-CombinedReport {
+    $state | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $jsonPath -Encoding UTF8 -ErrorAction Stop
+}
+function Read-TimedChoice {
+    param([string]$Question,[bool]$DefaultYes,[int]$Seconds=300)
+    $script:TimedChoiceTimedOut=$false
+    $default=if($DefaultYes){'Yes'}else{'No'}
+    Write-RunLine "$Question | Default: $default after $Seconds seconds. Press Y, N, or Enter."
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $consoleAvailable=$true
+    try { $null=[Console]::KeyAvailable } catch { $consoleAvailable=$false }
+    if(-not $consoleAvailable){
+        Write-RunLine "Console key input unavailable; waiting for the $default timeout default. Use -ScanOnly to avoid unattended updates." WARN
+    }
+    $lastBucket=-1
+    while($timer.Elapsed.TotalSeconds -lt $Seconds){
+        $remaining=[Math]::Max(0,[int][Math]::Ceiling($Seconds-$timer.Elapsed.TotalSeconds))
+        $bucket=[int][Math]::Floor($remaining/30)
+        if($bucket -ne $lastBucket){
+            Write-RunLine ("{0} seconds remaining | default: {1}" -f $remaining,$default)
+            $lastBucket=$bucket
+        }
+        if($consoleAvailable){
+            try{
+                if([Console]::KeyAvailable){
+                    $key=[Console]::ReadKey($true)
+                    if($key.Key -eq 'Y'){Write-RunLine 'Operator selected Yes.';return $true}
+                    if($key.Key -eq 'N'){Write-RunLine 'Operator selected No.';return $false}
+                    if($key.Key -eq 'Enter'){Write-RunLine "Operator accepted default: $default.";return $DefaultYes}
+                    if($key.Key -eq 'Escape'){Write-RunLine 'Operator cancelled.' WARN;return $false}
+                }
+            }catch{
+                $consoleAvailable=$false
+                Write-RunLine "Console input lost; timeout default remains $default." WARN
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    $script:TimedChoiceTimedOut=$true
+    Write-RunLine "No response: using default $default."
+    return $DefaultYes
+}
+function Initialize-Dependencies {
+    $required=@(
+        'Get-MissingWindowsUpdates.ps1',
+        'Install-OfficeUpdates.ps1',
+        'Invoke-WindowsUpdateEngine.ps1',
+        'Get-InteractiveSessionSnapshot.ps1'
+    )
+    if($ScriptBaseUri){
+        if(-not $ScriptBaseUri.IsAbsoluteUri -or $ScriptBaseUri.Scheme -ne 'https' -or $ScriptBaseUri.UserInfo -or $ScriptBaseUri.Query -or $ScriptBaseUri.Fragment){
+            throw 'ScriptBaseUri must be an absolute HTTPS directory URL without credentials, query, or fragment.'
+        }
+        if($script:ExplicitScriptDirectory){throw 'Specify ScriptDirectory or ScriptBaseUri, not both.'}
+        $privateRoot=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+        if(-not $privateRoot){throw 'Private local staging directory unavailable.'}
+        $script:stagingDirectory=Join-Path $privateRoot ('UpdateScripts-'+[guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($script:stagingDirectory)
+        # Restrict downloaded executable scripts to the running identity and SYSTEM.
+        $acl=New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true,$false)
+        foreach($sid in @([Security.Principal.WindowsIdentity]::GetCurrent().User,(New-Object Security.Principal.SecurityIdentifier('S-1-5-18')))){
+            $rule=New-Object Security.AccessControl.FileSystemAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow')
+            $acl.AddAccessRule($rule)
+        }
+        Set-Acl -LiteralPath $script:stagingDirectory -AclObject $acl -ErrorAction Stop
+        $root=$script:stagingDirectory
+        $base=$ScriptBaseUri.AbsoluteUri.TrimEnd('/')+'/'
+        foreach($name in $required){
+            $url=$base+[uri]::EscapeDataString($name)
+            Write-RunLine "Downloading dependency: $name"
+            Invoke-WebRequest -Uri $url -UseBasicParsing -MaximumRedirection 0 -OutFile (Join-Path $root $name) -ErrorAction Stop
+        }
+    }else{
+        if(-not $ScriptDirectory){throw 'No script directory. Run the main file from disk, or supply ScriptDirectory or ScriptBaseUri.'}
+        $root=(Resolve-Path -LiteralPath $ScriptDirectory -ErrorAction Stop).ProviderPath
+    }
+    foreach($name in $required){
+        $path=Join-Path $root $name
+        if(-not (Test-Path -LiteralPath $path -PathType Leaf)){throw "Required dependency is missing: $path"}
+        $tokens=$null;$parseErrors=$null
+        $null=[System.Management.Automation.Language.Parser]::ParseFile($path,[ref]$tokens,[ref]$parseErrors)
+        if($parseErrors.Count){throw ("Dependency syntax error in {0}: {1}" -f $name,($parseErrors.Message -join '; '))}
+        $script:dependencyPaths[$name]=$path
+        Write-RunLine "Dependency ready: $name"
+    }
+}
+function Read-WindowsMode {
+    Write-RunLine 'WINDOWS UPDATE SELECTION (Office will update independently)'
+    Write-RunLine '  [1] All updates (default): normal/security, drivers, firmware and feature updates'
+    Write-RunLine '  [2] Software/security only: no drivers, firmware or feature/other upgrades'
+    Write-RunLine '  [3] Feature updates only'
+    Write-RunLine 'Select 1, 2, or 3. Enter or no response after 300 seconds selects All.'
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $available=$true
+    try{$null=[Console]::KeyAvailable}catch{$available=$false;Write-RunLine 'Console input unavailable; waiting for the All timeout default.' WARN}
+    $last=-1
+    while($timer.Elapsed.TotalSeconds -lt 300){
+        $remaining=[int][Math]::Ceiling(300-$timer.Elapsed.TotalSeconds)
+        $bucket=[int][Math]::Floor($remaining/30)
+        if($bucket -ne $last){Write-RunLine "$remaining seconds remaining | default: All";$last=$bucket}
+        if($available){
+            try{
+                if([Console]::KeyAvailable){
+                    $key=[Console]::ReadKey($true)
+                    switch($key.KeyChar){
+                        '1' {return 'All'}
+                        '2' {return 'SoftwareOnly'}
+                        '3' {return 'FeatureOnly'}
+                    }
+                    if($key.Key -eq 'Enter'){return 'All'}
+                }
+            }catch{$available=$false;Write-RunLine 'Console input lost; default remains All.' WARN}
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    Write-RunLine 'No response: All updates selected.'
+    return 'All'
+}
+function Start-Worker {
+    param([string]$Name,[string]$WorkerPath,[hashtable]$Options)
+    if(-not (Test-Path -LiteralPath $WorkerPath -PathType Leaf)){throw "Worker missing: $WorkerPath"}
+    Write-RunLine "Starting $Name worker: $WorkerPath"
+    $job=Start-Job -Name ("Updates-$Name-$stamp") -ScriptBlock {
+        param([string]$Path,[hashtable]$Arguments)
+        $ErrorActionPreference='Stop'
+        & $Path @Arguments
+    } -ArgumentList $WorkerPath,$Options -ErrorAction Stop
+    $jobs[$Name]=$job
+}
+
+function Receive-Worker {
+    param([string]$Name)
+    $job=$jobs[$Name]
+    foreach($item in @(Receive-Job -Job $job -ErrorAction Continue -InformationAction Continue *>&1)){
+        if($null -eq $item){continue}
+        if($item.PSObject.Properties['StatusCode'] -or $item.PSObject.Properties['AuditResult']){
+            $results[$Name]=$item
+            continue
+        }
+        $level=if($item -is [System.Management.Automation.ErrorRecord]){'ERROR'}elseif($item -is [System.Management.Automation.WarningRecord]){'WARN'}else{'INFO'}
+        if($item -is [System.Management.Automation.InformationRecord]){
+            $message=[string]$item.MessageData
+        }else{
+            $message=($item | Out-String -Width 240).TrimEnd()
+        }
+        if($message){Write-RunLine $message $level $Name}
+    }
+}
+function Wait-Workers {
+    param([string[]]$Names)
+    $pending=@($Names)
+    $lastHeartbeat=Get-Date
+    while($pending.Count){
+        foreach($name in @($pending)){
+            Receive-Worker $name
+            $job=$jobs[$name]
+            if($job.State -in @('Completed','Failed','Stopped','Disconnected')){
+                Receive-Worker $name
+                if($job.State -ne 'Completed'){
+                    $reason=$job.ChildJobs[0].JobStateInfo.Reason
+                    Add-RunError "$name worker ended $($job.State): $reason"
+                }
+                if(-not $results.ContainsKey($name)){Add-RunError "$name worker returned no structured result; completion is unverified."}
+                Remove-Job -Job $job -ErrorAction SilentlyContinue
+                $jobs.Remove($name)
+                $pending=@($pending | Where-Object {$_ -ne $name})
+                Write-RunLine "$name worker finished."
+            }
+        }
+        if(((Get-Date)-$lastHeartbeat).TotalSeconds -ge 60 -and $pending.Count){
+            Write-RunLine ("Still running: "+($pending -join ', '))
+            $lastHeartbeat=Get-Date
+        }
+        if($pending.Count){Start-Sleep -Seconds 2}
+    }
+}
+
+# Interactive session inventory is imported from the shared WTS helper at runtime.
+
+function Get-SessionKey {
+    param($Session)
+    return ('{0}|{1}|{2}|{3}' -f $Session.Id,$Session.Domain,$Session.User,$Session.LogonFileTime)
+}
+function Invoke-OptionalSignOut {
+    if($NoSignOutPrompt){$state.SignOut='PromptSuppressed';return}
+    try{$sessions=@(Get-InteractiveSessionSnapshot)}
+    catch{$state.SignOut='SessionCheckFailed';Write-RunLine ("Cannot verify user sessions; no signout: "+$_.Exception.Message) WARN;return}
+    if(-not $sessions.Count){$state.SignOut='NoUsers';Write-RunLine 'No interactive user sessions detected.' OK;return}
+    foreach($s in $sessions){Write-RunLine ("Logged-on session: {0}\{1} | ID {2} | state {3} | idle {4:N1} min" -f $s.Domain,$s.User,$s.Id,$s.State,$s.IdleMinutes)}
+    if($sessions.Count -ne 1){$state.SignOut='MultipleSessions';Write-RunLine 'Multiple sessions detected; no automatic selection or bulk signout.' WARN;return}
+    $target=$sessions[0]
+    if($target.Id -eq (Get-Process -Id $PID).SessionId -or $target.LogonFileTime -le 0){
+        $state.SignOut='ExecutingSessionOrUnverifiedIdentity'
+        Write-RunLine 'Cannot safely sign out the session hosting this script, or its logon identity is unverified. Use a SYSTEM/RMM console.' WARN
+        return
+    }
+    Write-RunLine 'Signout closes the selected user session and may lose unsaved work. Confirm authorization before proceeding.' WARN
+    if(-not (Read-TimedChoice ("Sign out {0}\{1} (session {2})? (y/N)" -f $target.Domain,$target.User,$target.Id) $false)){
+        $state.SignOut='Declined';return
+    }
+    $approvedKey=Get-SessionKey $target
+    $notice='IT maintenance: your Windows session will be signed out in 5 minutes. Save your work now.'
+    $msgOutput=& "$env:SystemRoot\System32\msg.exe" "$($target.Id)" /time:300 $notice 2>&1
+    $msgCode=$LASTEXITCODE
+    foreach($line in $msgOutput){Write-RunLine ([string]$line)}
+    if($msgCode -ne 0){$state.SignOut='WarningDeliveryFailed';Write-RunLine "User warning failed (msg.exe $msgCode); signout cancelled." WARN;return}
+    Write-RunLine 'Signout approved. Five-minute countdown started; press N or Esc to cancel.' WARN
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $last=-1
+    while($timer.Elapsed.TotalSeconds -lt 300){
+        $remaining=[int][Math]::Ceiling(300-$timer.Elapsed.TotalSeconds)
+        $bucket=[int][Math]::Floor($remaining/30)
+        if($bucket -ne $last){Write-RunLine "Signout in $remaining seconds." WARN;$last=$bucket}
+        try{
+            if([Console]::KeyAvailable){
+                $key=[Console]::ReadKey($true)
+                if($key.Key -in @('N','Escape')){
+                    $state.SignOut='Cancelled';Write-RunLine 'Signout cancelled by technician.' WARN
+                    & "$env:SystemRoot\System32\msg.exe" "$($target.Id)" /time:30 'IT maintenance signout cancelled.' 2>&1 | ForEach-Object {Write-RunLine ([string]$_)}
+                    return
+                }
+            }
+        }catch{
+            $state.SignOut='CancellationInputLost'
+            Write-RunLine 'Cancellation input unavailable; signout cancelled for safety.' WARN
+            return
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    try{$current=@(Get-InteractiveSessionSnapshot)}
+    catch{$state.SignOut='FinalSessionCheckFailed';Write-RunLine 'Final session check failed; signout cancelled.' WARN;return}
+    if($current.Count -ne 1 -or (Get-SessionKey $current[0]) -ne $approvedKey){
+        $state.SignOut='SessionChanged';Write-RunLine 'Session identity changed during countdown; signout cancelled.' WARN;return
+    }
+    $output=& "$env:SystemRoot\System32\logoff.exe" "$($target.Id)" 2>&1
+    $code=$LASTEXITCODE
+    foreach($line in $output){Write-RunLine ([string]$line)}
+    if($code -ne 0){$state.SignOut='LogoffFailed';Add-RunError "logoff.exe returned $code.";return}
+    $state.SignOut='LogoffRequested'
+    Write-RunLine 'Windows accepted the signout request; checking session state.'
+    Start-Sleep -Seconds 5
+    try{
+        if(@(Get-InteractiveSessionSnapshot).Count -eq 0){$state.SignOut='NoUsersAfterLogoff';Write-RunLine 'No interactive sessions remain.' OK}
+        else{Write-RunLine 'A user session remains or a new user logged on. Office still runs non-forced.' WARN}
+    }catch{Write-RunLine 'Post-signout session verification unavailable.' WARN}
+}
+function Set-MaintenanceACPower {
+    Write-RunLine 'ADVISORY: Configuring the active power plan to remain awake while plugged in. AC sleep and hibernate timeouts will be set to Never, and AC lid-close action to Do nothing. Battery settings and the hibernation feature will not be changed. These AC settings persist.' WARN
+    $powercfg="$env:SystemRoot\System32\powercfg.exe"
+    # Resolve the active scheme once; do not depend on localized output labels.
+    $activeOutput=& $powercfg /getactivescheme 2>&1
+    $activeCode=$LASTEXITCODE
+    foreach($line in $activeOutput){Write-RunLine ([string]$line)}
+    $scheme=[regex]::Match(($activeOutput -join ' '),'(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b').Value
+    if($activeCode -ne 0 -or -not $scheme){throw "Cannot identify the active power scheme (powercfg exit $activeCode). No power settings changed."}
+    # Explicit power setting GUIDs; /setacvalueindex only changes AC settings.
+    $sleepSubgroup='238c9fa8-0aad-41ed-83f4-97be242c8f20'
+    $buttonsSubgroup='4f971e89-eebd-4455-a8de-9e59040e7347'
+    foreach($operation in @(
+        @{Label='AC sleep timeout (Never)';Subgroup=$sleepSubgroup;Setting='29f6c1db-86da-48c5-9fdb-f2b67b1f44da'},
+        @{Label='AC hibernate timeout (Never)';Subgroup=$sleepSubgroup;Setting='9d7815a6-7ee4-497e-8888-515a05f02364'},
+        @{Label='AC lid-close action (Do nothing)';Subgroup=$buttonsSubgroup;Setting='5ca83367-6e45-459f-a27b-476b1d01c936'}
+    )){
+        $out=& $powercfg /setacvalueindex $scheme $operation.Subgroup $operation.Setting 0 2>&1
+        $code=$LASTEXITCODE
+        foreach($line in $out){Write-RunLine ([string]$line)}
+        $state.PowerChanges+= [pscustomobject]@{Setting=$operation.Label;Scheme=$scheme;PowerSource='AC';Value=0;ExitCode=$code}
+        if($code -eq 0){Write-RunLine "$($operation.Label): command succeeded." OK}
+        else{Add-RunError "$($operation.Label): powercfg returned $code."}
+    }
+    # Apply changes to the same scheme, unless another process selected a different plan meanwhile.
+    $currentOutput=& $powercfg /getactivescheme 2>&1
+    $currentCode=$LASTEXITCODE
+    $currentScheme=[regex]::Match(($currentOutput -join ' '),'(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b').Value
+    if($currentCode -ne 0 -or $currentScheme -ne $scheme){
+        Add-RunError 'Active power scheme changed or could not be verified; saved AC settings were not explicitly reapplied.'
+    }else{
+        $out=& $powercfg /setactive $scheme 2>&1
+        $code=$LASTEXITCODE
+        foreach($line in $out){Write-RunLine ([string]$line)}
+        $state.PowerChanges+= [pscustomobject]@{Setting='Apply active power scheme';Scheme=$scheme;PowerSource='AC';ExitCode=$code}
+        if($code -eq 0){Write-RunLine 'Active power scheme reapplied.' OK}
+        else{Add-RunError "Could not reapply active power scheme: powercfg returned $code."}
+    }
+    Write-RunLine 'Battery sleep, hibernate and lid-close settings are unchanged. The Hibernate feature and Fast Startup are not enabled or disabled by this script.' OK
+    Write-RunLine 'Keep the PC plugged in for maintenance. Group Policy, Modern Standby, firmware, battery protection and manual sleep or hibernation can still interrupt maintenance.' WARN
+}
+
+function Register-EveningRestart {
+    $now=Get-Date
+    $at=$now.Date.AddHours(20).AddMinutes(5)
+    if($now.AddMinutes(5) -gt $at){
+        $at=$now.AddMinutes(5)
+        if($at.Date -ne $now.Date){$at=$now.Date.AddDays(1).AddHours(20).AddMinutes(5)}
+    }
+    # All executable task logic lives in the task action; no writable script path is executed as SYSTEM.
+    $taskBody=@'
+$ErrorActionPreference='Stop'
+$log='__REBOOT_LOG__'
+function Note([string]$m){Add-Content -LiteralPath $log -Encoding UTF8 -Value ("{0:o} {1}" -f (Get-Date),$m)}
+$m=$null;$owned=$false
+try{
+    if((Get-Date).Hour -lt 20){Note 'Skipped: outside the evening reboot window.';exit 2}
+    $m=New-Object System.Threading.Mutex($false,'Global\WindowsUpdateScripts.CombinedPatching')
+    try{$owned=$m.WaitOne(0)}catch [System.Threading.AbandonedMutexException]{$owned=$true}
+    if(-not $owned){Note 'Skipped: combined update workflow is still running.';exit 2}
+    $wua=New-Object -ComObject Microsoft.Update.Session
+    if($wua.CreateUpdateInstaller().IsBusy){Note 'Skipped: Windows Update installer busy.';exit 2}
+    Note 'Requesting normal restart without forced closure. Open applications may block the reboot.'
+    $output=& "$env:SystemRoot\System32\shutdown.exe" /r /t 0 2>&1
+    $code=$LASTEXITCODE
+    foreach($line in $output){Note ([string]$line)}
+    Note "shutdown.exe exit code: $code"
+    exit $code
+}catch{try{Note ("Restart failed: "+$_.Exception.Message)}catch{};exit 1}
+finally{if($owned -and $m){$m.ReleaseMutex()};if($m){$m.Dispose()}}
+'@
+    $rebootLog=Join-Path $logDir 'CombinedUpdates-Reboot.log'
+    $taskBody=$taskBody.Replace('__REBOOT_LOG__',$rebootLog.Replace("'","''"))
+    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($taskBody))
+    $action=New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -EncodedCommand $encoded"
+    $trigger=New-ScheduledTaskTrigger -Once -At $at
+    $principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings=New-ScheduledTaskSettingsSet -WakeToRun -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'One-time update restart; normal shutdown, no forced app closure; no missed-run catch-up.' -Force -ErrorAction Stop | Out-Null
+    $verified=Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    if($verified.State -eq 'Disabled'){throw 'Reboot task is disabled.'}
+    $state.Reboot='Scheduled'
+    $state.RebootAtLocal=$at.ToString('o')
+    Write-RunLine ("ADVISORY: One-time non-forced reboot scheduled for {0:yyyy-MM-dd HH:mm:ss} PC-local. Save work; leave PC powered on and connected to AC." -f $at) WARN
+    Write-RunLine "Task: $taskName | No forced closure, no daytime catch-up. A busy installer or blocking app can prevent restart." WARN
+    try{
+        $sessions=@(Get-InteractiveSessionSnapshot)
+        foreach($s in $sessions){
+            $warning="IT maintenance: a Windows restart is scheduled for $($at.ToString('yyyy-MM-dd HH:mm')) local time. Save your work and leave the PC powered on."
+            $out=& "$env:SystemRoot\System32\msg.exe" "$($s.Id)" /time:120 $warning 2>&1
+            $code=$LASTEXITCODE
+            foreach($line in $out){Write-RunLine ([string]$line)}
+            if($code -ne 0){Write-RunLine "Could not notify session $($s.Id): msg.exe $code." WARN}
+        }
+    }catch{Write-RunLine ("User notification unavailable: "+$_.Exception.Message) WARN}
+}
+function Show-CombinedSummary {
+    Write-RunLine ('='*66)
+    Write-RunLine 'COMBINED UPDATE SUMMARY'
+    if($state.Audit){
+        Write-RunLine ("Audit Windows: "+$state.Audit.WindowsText)
+        Write-RunLine ("Audit Office : "+$state.Audit.OfficeText)
+    }
+    if($state.Windows){
+        $w=$state.Windows
+        Write-RunLine ("Windows: {0} installed | {1} failed/skipped | {2} not attempted/unconfirmed | reboot required: {3}" -f $w.Installed,$w.FailedOrSkipped,$w.NotAttemptedOrUnconfirmed,$w.RebootRequired)
+        $installed=@($w.UpdateInventory | Where-Object {$_.Selected -and $_.Outcome -eq 'Installed'})
+        $failed=@($w.UpdateInventory | Where-Object {$_.Selected -and $_.Outcome -match 'Failed|Skipped'})
+        if($installed.Count){
+            $kinds=@($installed | Group-Object Kind | ForEach-Object {"$($_.Name): $($_.Count)"})
+            Write-RunLine ("Installed by type: "+($kinds -join ' | ')) OK
+        }
+        foreach($failure in @($failed | Select-Object -First 5)){
+            Write-RunLine ("Failed/skipped: {0} | {1} | {2}" -f $failure.Title,$failure.Outcome,$failure.HResult) WARN
+        }
+        if($failed.Count -gt 5){Write-RunLine ("{0} additional failed/skipped updates; see Windows report." -f ($failed.Count-5)) WARN}
+        if($w.InstallBlockedReason){Write-RunLine ("Windows blocker: "+$w.InstallBlockedReason) WARN}
+        Write-RunLine ("Windows result code: {0} | report: {1}" -f $w.StatusCode,$w.JsonFile)
+    }elseif($state.UpdateApproved){Write-RunLine 'Windows: result unavailable.' WARN}
+    if($state.Office){
+        $o=$state.Office
+        Write-RunLine ("Office: {0} | {1} -> {2} | target: {3} | verified: {4}" -f $o.Status,$o.BeforeBuild,$o.AfterBuild,$o.ExpectedBuild,$o.UpdateCompletionVerified)
+        Write-RunLine ("Office detail: "+$o.Detail)
+    }elseif($state.UpdateApproved){Write-RunLine 'Office: result unavailable.' WARN}
+    Write-RunLine ("Windows mode: "+$state.WindowsMode)
+    Write-RunLine ("Signout: "+$state.SignOut)
+    Write-RunLine ("Restart: {0} {1}" -f $state.Reboot,$state.RebootAtLocal)
+    foreach($err in $state.Errors){Write-RunLine ("Workflow issue: "+$err) ERROR}
+    Write-RunLine ("Logs: "+$logPath)
+    Write-RunLine ("Report: "+$jsonPath)
+    Write-RunLine 'Rerun after reboot to verify remaining Windows/Office updates.'
+    Write-RunLine ('='*66)
+}
+
+# Worker scripts are external files, resolved and validated by Initialize-Dependencies.
+
+# Run automatically when the combined script is executed.
+try{
+    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal=New-Object Security.Principal.WindowsPrincipal($identity)
+    if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run in an elevated Windows PowerShell console.'}
+    if([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess){throw 'Run in 64-bit Windows PowerShell.'}
+    $logDir=[IO.Path]::GetFullPath($logDir)
+    [void][IO.Directory]::CreateDirectory($logDir)
+    $mutex=New-Object System.Threading.Mutex($false,'Global\WindowsUpdateScripts.CombinedPatching')
+    try{$owned=$mutex.WaitOne(0)}catch [System.Threading.AbandonedMutexException]{$owned=$true}
+    if(-not $owned){throw 'Another combined patch workflow or its reboot action is active.'}
+    Write-RunLine ("COMBINED UPDATE | {0} | {1:o}" -f $env:COMPUTERNAME,(Get-Date))
+    Save-CombinedReport
+    Initialize-Dependencies
+    . $script:dependencyPaths['Get-InteractiveSessionSnapshot.ps1']
+    Start-Worker 'Audit' $script:dependencyPaths['Get-MissingWindowsUpdates.ps1'] @{PassThru=$true}
+    Wait-Workers @('Audit')
+    if($results.ContainsKey('Audit')){$state.Audit=$results['Audit']}
+    Save-CombinedReport
+    if($ScanOnly){Write-RunLine 'Audit-only mode: no changes made.'}
+    elseif(Read-TimedChoice 'Do you want to do updates? (Y/n)' $true){
+        $state.UpdateApproved=$true
+        $state.WindowsMode=if($script:TimedChoiceTimedOut){'All'}else{Read-WindowsMode}
+        $engineMode=switch($state.WindowsMode){
+            'All'{'All'}
+            'SoftwareOnly'{'Software'}
+            'FeatureOnly'{'FeatureOnly'}
+            default{throw "Unknown Windows mode: $($state.WindowsMode)"}
+        }
+        Write-RunLine ("Selected Windows mode: "+$state.WindowsMode+"; Office updates enabled.")
+        try{Invoke-OptionalSignOut}
+        catch{$state.SignOut='SignOutError';Add-RunError ("Signout failed; continuing with non-forced updates: "+$_.Exception.Message)}
+        try{Set-MaintenanceACPower}
+        catch{Add-RunError ("Power configuration failed or incomplete; continuing updates: "+$_.Exception.Message)}
+        Save-CombinedReport
+        # Both workers launch before waiting. The Office worker cannot close apps and
+        # the Windows worker cannot initiate a restart.
+        $running=@()
+        try{
+            Start-Worker 'Office' $script:dependencyPaths['Install-OfficeUpdates.ps1'] @{NoForceAppShutdown=$true;TimeoutMinutes=$OfficeTimeoutMinutes;LogDirectory=$logDir}
+            $running+='Office'
+        }catch{Add-RunError ("Office worker launch failed: "+$_.Exception.Message)}
+        try{
+            Start-Worker 'Windows' $script:dependencyPaths['Invoke-WindowsUpdateEngine.ps1'] @{Mode=$engineMode;LogDirectory=$logDir;NoRebootPrompt=$true;NoAutoReboot=$true;FeatureTitle=$FeatureTitle}
+            $running+='Windows'
+        }catch{Add-RunError ("Windows worker launch failed: "+$_.Exception.Message)}
+        if($running.Count){Wait-Workers $running}
+        if($results.ContainsKey('Windows')){
+            $state.Windows=$results['Windows']
+            if($state.Windows.StatusCode -eq 1){Add-RunError 'Windows reported errors; see per-update details and Windows JSON.'}
+            if($state.Windows.NotAttemptedOrUnconfirmed -gt 0){Write-RunLine 'Some Windows updates were deferred or unconfirmed; rerun after reboot.' WARN}
+        }
+        if($results.ContainsKey('Office')){
+            $state.Office=$results['Office']
+            if($state.Office.StatusCode -eq 1){Add-RunError 'Office reported an error; see Office JSON and log.'}
+            elseif($state.Office.StatusCode -eq 2){Write-RunLine 'Office deferred, unsupported, at policy target, or not fully verified; review Office detail.' WARN}
+        }
+        Save-CombinedReport
+        if($NoScheduledReboot){$state.Reboot='SuppressedBySwitch';Write-RunLine 'Restart scheduling suppressed; existing scheduled tasks are not changed.' WARN}
+        elseif($running.Count -eq 0){$state.Reboot='NotScheduledNoWorkerStarted';Write-RunLine 'No update workers started; not scheduling reboot.' WARN}
+        else{
+            try{Register-EveningRestart}
+            catch{$state.Reboot='ScheduleFailed';Add-RunError ("Reboot scheduling failed: "+$_.Exception.Message)}
+        }
+    }else{Write-RunLine 'Updates declined; no power changes, signout or reboot scheduled.'}
+}catch{
+    try{Add-RunError ("Workflow failure: "+$_.Exception.Message+" | "+$_.ScriptStackTrace)}
+    catch{Write-Host ("Workflow/logging failure: "+$_.Exception.Message) -ForegroundColor Red}
+}finally{
+    # Never stop a running servicing worker merely because orchestration encountered an error.
+    if($jobs.Count){
+        Write-Host 'Waiting for remaining update workers; they will not be forcibly terminated.' -ForegroundColor Yellow
+        foreach($name in @($jobs.Keys)){
+            $job=$jobs[$name]
+            try{
+                Wait-Job -Job $job | Out-Null
+                Receive-Worker $name
+                if($results.ContainsKey($name)){if($name -eq 'Windows'){$state.Windows=$results[$name]}elseif($name -eq 'Office'){$state.Office=$results[$name]}else{$state.Audit=$results[$name]}}
+                Remove-Job -Job $job -ErrorAction SilentlyContinue
+                $jobs.Remove($name)
+            }catch{Write-Host ("Worker finalization error: "+$_.Exception.Message) -ForegroundColor Red}
+        }
+    }
+    $state.CompletedLocal=(Get-Date).ToString('o')
+    try{Save-CombinedReport;Show-CombinedSummary}
+    catch{Write-Host ("Final summary/report failure: "+$_.Exception.Message) -ForegroundColor Red}
+    if($script:stagingDirectory -and -not $jobs.Count){
+        try{Remove-Item -LiteralPath $script:stagingDirectory -Recurse -Force -ErrorAction Stop}
+        catch{Write-Host ("Dependency cleanup failed: "+$_.Exception.Message) -ForegroundColor Yellow}
+    }
+    if($owned -and $mutex){$mutex.ReleaseMutex()}
+    if($mutex){$mutex.Dispose()}
+}
