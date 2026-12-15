@@ -24,6 +24,7 @@
 #>
 [CmdletBinding()]
 param([switch]$PassThru)
+. (Join-Path $PSScriptRoot 'Get-WindowsUpdatePolicy.ps1')
 
 function Get-UpdateGroup {
     param([Parameter(Mandatory)] $Update)
@@ -59,6 +60,7 @@ function Get-UpdateGroup {
     if ($featureTitle -or ($upgrade -and ($osTitle -or $windowsProduct))) {
         return 'Feature'
     }
+    if($upgrade){return 'OtherUpgrade'}
     return 'Software'
 }
 
@@ -544,6 +546,11 @@ try {
     }
 
     $stage = 'Classifying applicable updates'
+    $policy=Get-WindowsUpdatePolicySnapshot
+    foreach($source in $policy.Sources){
+        foreach($key in @($source.Values.Keys|Sort-Object)){Write-Host ("Policy [{0}] {1}={2}" -f $source.Source,$key,$source.Values[$key])}
+    }
+    foreach($err in $policy.Errors){Write-Warning ('Policy read incomplete: '+$err)}
     $seen = @{}
     $entries = @(
         for ($i = 0; $i -lt $scan.Updates.Count; $i++) {
@@ -561,24 +568,35 @@ try {
                 Title = [string]$update.Title
                 KB = $kb -join ', '
                 Group = Get-UpdateGroup -Update $update
+                PolicyReason = Get-UpdatePolicyBlockReason -Update $update -Kind (Get-UpdateGroup -Update $update) -Policy $policy
             }
         }
     )
 
-    $softwareCount = @($entries | Where-Object Group -eq 'Software').Count
+    $deferred=@($entries | Where-Object {$_.PolicyReason})
+    $entries=@($entries | Where-Object {-not $_.PolicyReason})
+    if($deferred.Count){
+        Write-Host 'DEFERRED BY UPDATE POLICY' -ForegroundColor Yellow
+        foreach($entry in $deferred){Write-Warning ($entry.Title+': '+$entry.PolicyReason)}
+    }
+    $softwareCount = @($entries | Where-Object {$_.Group -in @('Software','OtherUpgrade')}).Count
     $driverCount = @($entries | Where-Object Group -eq 'DriverFirmware').Count
     $featureCount = @($entries | Where-Object Group -eq 'Feature').Count
     $script:AuditSummary.WindowsText = ('{0} missing | {1} normal/security, {2} drivers/firmware, {3} feature' -f $entries.Count,$softwareCount,$driverCount,$featureCount)
-    $script:AuditSummary.WindowsColor = if ($entries.Count) { 'Yellow' } else { 'Green' }
+    if($deferred.Count){$script:AuditSummary.WindowsText += (' | {0} policy-deferred' -f $deferred.Count)}
+    $script:AuditSummary.WindowsColor = if ($entries.Count -or $deferred.Count -or $policy.Errors.Count) { 'Yellow' } else { 'Green' }
+    if($deferred.Count -and -not $entries.Count){$script:AuditSummary.WindowsAction='Wait for update policy eligibility; rescan'}
     if ($entries.Count) { $script:AuditSummary.WindowsAction = 'Install applicable Windows updates' }
 
-    Write-UpdateGroup -Heading 'Normal / Security Updates' -Entries @($entries | Where-Object Group -eq 'Software')
+    Write-UpdateGroup -Heading 'Normal / Security Updates' -Entries @($entries | Where-Object {$_.Group -in @('Software','OtherUpgrade')})
     Write-UpdateGroup -Heading 'Drivers / Firmware' -Entries @($entries | Where-Object Group -eq 'DriverFirmware')
     Write-UpdateGroup -Heading 'Feature Updates' -Entries @($entries | Where-Object Group -eq 'Feature')
     Write-Host ''
     Write-Host ('TOTAL AVAILABLE: {0}' -f $entries.Count) -ForegroundColor $(if ($entries.Count) { 'Yellow' } else { 'Green' })
     if ($entries.Count -eq 0) {
-        Write-Host 'No missing, non-hidden updates were offered by the configured source.' -ForegroundColor Green
+        if($deferred.Count){Write-Host 'No policy-eligible updates; deferred updates are not counted as installable.' -ForegroundColor Yellow}
+        elseif($policy.Errors.Count){Write-Warning 'No offered updates; policy could not be fully verified.'}
+        else{Write-Host 'No missing, non-hidden updates were offered by the configured source.' -ForegroundColor Green}
     }
 } catch {
     $hex = '0x{0:X8}' -f ([long]$_.Exception.HResult -band 4294967295L)

@@ -2,11 +2,11 @@
 
 Modular PowerShell tools for auditing and installing Windows and Microsoft Office Click-to-Run updates on Windows workstations.
 
-**Version 2.0.4.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
+**Version 2.0.5.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
 
 ## Quick start
 
-Download or clone this repository and keep all five PowerShell files in the same directory. From an elevated Windows PowerShell console in that directory:
+Download or clone this repository and keep all six PowerShell files in the same directory. From an elevated Windows PowerShell console in that directory:
 
 ```powershell
 .\Install-CombinedUpdates.ps1
@@ -26,7 +26,7 @@ After reviewing and trusting the source, resolve the current commit once and ret
 $ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/Windows-Update-Tools/commits/main').sha; $base="https://raw.githubusercontent.com/ANiceBear/Windows-Update-Tools/$ref/"; & ([scriptblock]::Create((Invoke-RestMethod ($base+'Install-CombinedUpdates.ps1')))) -ScriptBaseUri $base
 ```
 
-For an audit-only remote run, append -ScanOnly to the command. For controlled production deployments, use an explicitly reviewed, fixed commit SHA instead of resolving the latest main branch. This command executes code with the caller's privileges; commit consistency does not authenticate or validate the safety of newly published code. Never run an unreviewed remote script as administrator. The controller downloads its four dependencies over HTTPS into a restricted local staging directory, checks their PowerShell syntax, and attempts to remove them after completion.
+For an audit-only remote run, append -ScanOnly to the command. For controlled production deployments, use an explicitly reviewed, fixed commit SHA instead of resolving the latest main branch. This command executes code with the caller's privileges; commit consistency does not authenticate or validate the safety of newly published code. Never run an unreviewed remote script as administrator. The controller downloads its five dependencies over HTTPS into a restricted local staging directory, checks their PowerShell syntax, and attempts to remove them after completion.
 
 ## Workflow
 
@@ -48,6 +48,7 @@ Keep laptops plugged in during maintenance. Power policies, Modern Standby, firm
 | Get-MissingWindowsUpdates.ps1 | Read-only Windows and Office audit |
 | Install-OfficeUpdates.ps1 | Channel-aware Office Click-to-Run update and verification |
 | Invoke-WindowsUpdateEngine.ps1 | Shared Windows Update engine; All, Software, FeatureOnly |
+| Get-WindowsUpdatePolicy.ps1 | Shared read-only policy and deferral guard |
 | Get-InteractiveSessionSnapshot.ps1 | Shared native interactive-session inventory |
 
 No duplicate Windows Update wrapper scripts are required.
@@ -84,3 +85,7 @@ Unregister-ScheduledTask -TaskName 'CombinedUpdates-EveningRestart' -Confirm:$fa
 Use an isolated workstation or virtual machine to verify the audit, menu defaults, update workers, logging, AC settings, and scheduled reboot before wider deployment. Native console key input is required for interactive choices; unsupported remote consoles use the timeout defaults. Review the logs and repeat the audit after restart.
 
 This project makes persistent system changes when update approval is granted. Back up important data, obtain authorization, and schedule a suitable maintenance window. No warranty or production validation is implied by public availability.
+
+## Update deferrals and notification behavior
+
+The audit and installer honor detected Group Policy, effective device MDM policy and local Windows Update pause/deferral settings. The guard conservatively applies restrictions from any detected source, checks target feature release/product and driver exclusions, and rechecks policy before download and installation. Day-based deferral uses WUA LastDeploymentChangeTime (last publication on the configured server, not guaranteed original Microsoft release); revisions can be deferred longer, and unreadable dates or policies defer affected updates rather than overriding them. The configured WUA source remains unchanged. All means eligible updates only; no policy values are modified. Office retains its own channel and update-policy checks. The controller logs evening reboot scheduling without sending a reboot popup; separately approved signout warnings remain. Windows itself may display native notifications.

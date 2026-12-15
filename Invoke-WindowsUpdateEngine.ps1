@@ -509,7 +509,7 @@ function Write-UpdateEnvironment {
             }
         } catch { Write-Log ('Unable to read update policy {0}: {1}' -f $entry.Path, $_.Exception.Message) 'WARN' }
     }
-    Write-Log 'Policy values are diagnostic only; actual update availability is determined by the configured service and WUA. Stopped trigger-start services are not automatically considered blocked.'
+    Write-Log 'WUA determines the configured offer set; a read-only guard also enforces deferrals, pauses, driver exclusion and target release.'
 }
 
 function Test-UpdateInstallReady {
@@ -537,6 +537,8 @@ function Test-UpdateInstallReady {
 }
 
 . (Join-Path $PSScriptRoot 'Get-InteractiveSessionSnapshot.ps1')
+. (Join-Path $PSScriptRoot 'Get-WindowsUpdatePolicy.ps1')
+$script:PolicySnapshot=$null
 
 function Get-LockAuditStatus {
     $guid='{0CCE921C-69AE-11D9-BED3-505054503030}'
@@ -793,6 +795,8 @@ function New-PatchReport {
         FailedOrSkipped = $script:Failed
         NotAttemptedOrUnconfirmed = [Math]::Max(0,$selected.Count-$script:Installed-$script:Failed)
         UpdateInventory = @($script:UpdateInventory.ToArray())
+        PolicySnapshot = $script:PolicySnapshot
+        PolicyDeferred = @($script:UpdateInventory | Where-Object {$_.PolicyReason}).Count
         PendingRebootIndicators = @($script:PendingRebootIndicators)
         InitialPendingRebootIndicators = @($script:InitialPendingRebootIndicators)
         RebootAdvisory = $script:RebootAdvisory
@@ -974,10 +978,17 @@ function Install-UpdateBatch {
     }
     Write-ConsoleSection ('UPDATE BATCH | {0} | {1} update(s)' -f $Name,$Entries.Count)
     Write-Log ('Starting batch {0} ({1} update(s)).' -f $Name, $Entries.Count)
+    $policyNow=Get-WindowsUpdatePolicySnapshot
     $ready = New-Object -ComObject Microsoft.Update.UpdateColl
     $toDownload = New-Object -ComObject Microsoft.Update.UpdateColl
     foreach ($entry in $Entries) {
         $update = $entry.Update
+        $reason=Get-UpdatePolicyBlockReason -Update $update -Kind $entry.Kind -Policy $policyNow
+        if($reason){
+            foreach($row in @($script:UpdateInventory | Where-Object {$_.UpdateId -eq [string]$update.Identity.UpdateID -and $_.RevisionNumber -eq [int]$update.Identity.RevisionNumber})){$row.PolicyReason=$reason;$row.Outcome='Deferred by policy'}
+            Write-Log ('POLICY DEFER before download: {0}: {1}' -f $entry.Title,$reason) 'WARN'
+            continue
+        }
         try {
             # Driver/firmware CanRequestUserInput is advisory, not proof that
             # unattended installation will fail. Let WUA attempt quiet servicing
@@ -1030,6 +1041,18 @@ function Install-UpdateBatch {
         if (-not $script:RebootRequired) { $script:RunError = $true }
         return
     }
+    $policyNow=Get-WindowsUpdatePolicySnapshot
+    $allowed=New-Object -ComObject Microsoft.Update.UpdateColl
+    for($i=0;$i -lt $ready.Count;$i++){
+        $u=$ready.Item($i)
+        $reason=Get-UpdatePolicyBlockReason -Update $u -Kind (Get-UpdateKind $u) -Policy $policyNow
+        if($reason){
+            foreach($row in @($script:UpdateInventory | Where-Object {$_.UpdateId -eq [string]$u.Identity.UpdateID -and $_.RevisionNumber -eq [int]$u.Identity.RevisionNumber})){$row.PolicyReason=$reason;$row.Outcome='Deferred by policy'}
+            Write-Log ('POLICY DEFER before install: {0}: {1}' -f $u.Title,$reason) 'WARN'
+        }else{[void]$allowed.Add($u)}
+    }
+    if($allowed.Count -eq 0){return}
+    $ready=$allowed
     $script:Stage = 'Installing batch ' + $Name
     $installer.Updates = $ready
     $installer.AllowSourcePrompts = [bool]$AllowInteractive
@@ -1127,6 +1150,8 @@ try {
         throw ('Scan did not fully succeed: {0} ({1}). See preceding WUA warnings.' -f (Get-ResultName $scan.ResultCode), $scan.ResultCode)
     }
     $script:Stage = 'Classifying updates'
+    $script:PolicySnapshot=Get-WindowsUpdatePolicySnapshot
+    foreach($err in $script:PolicySnapshot.Errors){Write-Log ('Policy read error: '+$err) 'WARN'}
     $selected = @()
     for ($i = 0; $i -lt $scan.Updates.Count; $i++) {
         $update = $scan.Updates.Item($i)
@@ -1137,13 +1162,18 @@ try {
             'FeatureOnly' { $kind -eq 'Feature' }
         }
         if ($kind -eq 'Feature' -and $update.Title -notlike $FeatureTitle) { $include = $false }
-        $script:UpdateInventory.Add([pscustomobject]@{ Title=[string]$update.Title; Kind=$kind; Selected=[bool]$include; UpdateId=[string]$update.Identity.UpdateID; RevisionNumber=[int]$update.Identity.RevisionNumber; Outcome=$(if ($include) {'Selected'} else {'Excluded'}); ResultCode=$null; HResult=$null; RebootRequired=$null })
+        $policyReason=$null
+        if($include){$policyReason=Get-UpdatePolicyBlockReason -Update $update -Kind $kind -Policy $script:PolicySnapshot}
+        if($policyReason){$include=$false}
+        $script:UpdateInventory.Add([pscustomobject]@{ Title=[string]$update.Title; Kind=$kind; Selected=[bool]$include; UpdateId=[string]$update.Identity.UpdateID; RevisionNumber=[int]$update.Identity.RevisionNumber; Outcome=$(if ($policyReason) {'Deferred by policy'} elseif ($include) {'Selected'} else {'Excluded'}); PolicyReason=$policyReason; ResultCode=$null; HResult=$null; RebootRequired=$null })
         if ($include) {
             $selected += [pscustomobject]@{
                 Update = $update; Title = [string]$update.Title; Kind = $kind
                 Exclusive = ([int]$update.InstallationBehavior.Impact -eq 2)
             }
             Write-Log ('SELECT [{0}] {1}' -f $kind, $update.Title)
+        } elseif($policyReason){
+            Write-Log ('POLICY DEFER [{0}] {1}: {2}' -f $kind,$update.Title,$policyReason) 'WARN'
         } else {
             Write-Log ('EXCLUDE [{0}] {1}' -f $kind, $update.Title)
         }
@@ -1166,7 +1196,7 @@ try {
     if ($ScanOnly) {
         Write-Log 'Scan only; no downloads or installations performed.'
     } elseif ($selected.Count -eq 0) {
-        Write-Log 'No applicable updates matching this variant.'
+        Write-Log ('No eligible updates matching this variant. Policy-deferred: {0}' -f @($script:UpdateInventory | Where-Object {$_.PolicyReason}).Count)
     } elseif (-not $canInstall -or $script:RebootRequired) {
         if (-not $script:InstallBlockedReason) { $script:InstallBlockedReason = 'A WUA reboot was detected earlier in this run. Restart and rerun.' }
         Write-Log ('Deferring {0} selected update(s): {1}' -f $selected.Count, $script:InstallBlockedReason) 'WARN'
@@ -1253,5 +1283,5 @@ if ($PauseOnCompletion -and -not $ExitWithCode -and -not $script:RestartRequeste
     catch { Write-Log ('Pause unavailable: {0}' -f $_.Exception.Message) 'WARN' }
 }
 # Preserve existing structured output for callers; display summary above is host-only.
-$result | Select-Object -Property Computer,Mode,ScanOnly,ScanCompleted,Selected,Installed,FailedOrSkipped,NotAttemptedOrUnconfirmed,RebootRequired,RestartDecision,RestartRequested,StatusCode,JsonFile,JsonFailed,LogFile,LogFailed,InstallBlockedReason,UpdateInventory
+$result | Select-Object -Property Computer,Mode,ScanOnly,ScanCompleted,Selected,Installed,FailedOrSkipped,NotAttemptedOrUnconfirmed,RebootRequired,RestartDecision,RestartRequested,StatusCode,JsonFile,JsonFailed,LogFile,LogFailed,InstallBlockedReason,UpdateInventory,PolicyDeferred,PolicySnapshot
 if ($ExitWithCode) { exit $statusCode }

@@ -45,7 +45,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.4. Test on a representative workstation before fleet deployment.
+    Version 2.0.5. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -65,7 +65,7 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.4'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.5'; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
     RebootEvidence=@(); RebootCheckErrors=@(); WindowsUpdateRequestedRestart=$false; RebootBootMarker=$null
@@ -139,7 +139,8 @@ function Initialize-Dependencies {
         'Get-MissingWindowsUpdates.ps1',
         'Install-OfficeUpdates.ps1',
         'Invoke-WindowsUpdateEngine.ps1',
-        'Get-InteractiveSessionSnapshot.ps1'
+        'Get-InteractiveSessionSnapshot.ps1',
+        'Get-WindowsUpdatePolicy.ps1'
     )
     if($ScriptBaseUri){
         if(-not $ScriptBaseUri.IsAbsoluteUri -or $ScriptBaseUri.Scheme -ne 'https' -or $ScriptBaseUri.UserInfo -or $ScriptBaseUri.Query -or $ScriptBaseUri.Fragment){
@@ -572,16 +573,7 @@ finally{if($owned -and $m){$m.ReleaseMutex()};if($m){$m.Dispose()}}
     $state.RebootAtLocal=$at.ToString('o')
     Write-RunLine ("ADVISORY: One-time non-forced reboot scheduled for {0:yyyy-MM-dd HH:mm:ss} PC-local. Save work; leave PC powered on and connected to AC." -f $at) WARN
     Write-RunLine "Task: $taskName | No forced closure, no daytime catch-up. A busy installer or blocking app can prevent restart." WARN
-    try{
-        $sessions=@(Get-InteractiveSessionSnapshot)
-        foreach($s in $sessions){
-            $warning="IT maintenance: a Windows restart is scheduled for $($at.ToString('yyyy-MM-dd HH:mm')) local time. Save your work and leave the PC powered on."
-            $out=& "$env:SystemRoot\System32\msg.exe" "$($s.Id)" /time:120 $warning 2>&1
-            $code=$LASTEXITCODE
-            foreach($line in $out){Write-RunLine ([string]$line)}
-            if($code -ne 0){Write-RunLine "Could not notify session $($s.Id): msg.exe $code." WARN}
-        }
-    }catch{Write-RunLine ("User notification unavailable: "+$_.Exception.Message) WARN}
+    Write-RunLine 'Reboot schedule is logged only; no user notification popup is sent.'
 }
 function Show-CombinedSummary {
     Write-RunLine ('='*66)
@@ -674,7 +666,8 @@ try{
         if($results.ContainsKey('Windows')){
             $state.Windows=$results['Windows']
             if($state.Windows.StatusCode -eq 1){Add-RunError 'Windows reported errors; see per-update details and Windows JSON.'}
-            if($state.Windows.NotAttemptedOrUnconfirmed -gt 0){Write-RunLine 'Some Windows updates were deferred or unconfirmed; rerun after reboot.' WARN}
+            if($state.Windows.PolicyDeferred -gt 0){Write-RunLine ("Windows updates deferred by policy: "+$state.Windows.PolicyDeferred) WARN}
+            if($state.Windows.NotAttemptedOrUnconfirmed -gt 0){Write-RunLine 'Some Windows updates were deferred or unconfirmed; review policy and readiness before retrying.' WARN}
         }
         if($results.ContainsKey('Office')){
             $state.Office=$results['Office']
