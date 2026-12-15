@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Audits and updates Windows and Microsoft Office, then schedules a non-forced evening restart.
+    Audits and updates Windows and Microsoft Office, then optionally offers an evening restart.
 .DESCRIPTION
     Main controller for separate audit, Office, and Windows Update engines.
     Run locally, elevated, in 64-bit Windows PowerShell 5.1 or as SYSTEM.
@@ -22,7 +22,9 @@
     Battery settings and the system-wide hibernation feature are left unchanged.
     After patch attempts, schedules one non-forced restart at 20:00:30 local or at least 30 seconds
     later if it is already after 20:00:30. If that would cross midnight, schedules the next evening.
-    Reboot is scheduled only with affirmative Windows restart evidence, even if no updates installed.
+    Reboot is scheduled only with affirmative Windows restart evidence AND explicit administrator approval.
+    After workers, cleanup, summary and saved reports, the final console prompt defaults to No after 300 seconds.
+    Approved update runs cancel any previous task of this workflow before starting; no response creates no task.
     Installed updates or an Office application restart alone do not justify a Windows reboot.
     Recheck evidence and boot identity at task execution. No daytime catch-up or forced app closure.
     The scheduled action skips if WUA is busy or the combined workflow is still active.
@@ -37,7 +39,7 @@
 .PARAMETER NoSignOutPrompt
     Skip the optional signout question for unattended runs.
 .PARAMETER NoScheduledReboot
-    Do not create or change the reboot task (does not cancel an already scheduled task).
+    Suppress the final reboot question. Approved maintenance runs still cancel any previous task of this workflow.
 .PARAMETER LogDirectory
     Directory for every worker report and the combined log (default C:\UpdateLogs).
 .PARAMETER ScriptDirectory
@@ -47,7 +49,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.6. Test on a representative workstation before fleet deployment.
+    Version 2.0.7. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -67,16 +69,18 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.6'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.7'; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
     RebootEvidence=@(); RebootCheckErrors=@(); WindowsUpdateRequestedRestart=$false; RebootBootMarker=$null
-    LogFile=$logPath; JsonFile=$jsonPath; CompletedLocal=$null
+    LogFile=$logPath; JsonFile=$jsonPath; CompletedLocal=$null; RebootDecisionLocal=$null; PriorRebootTaskCancelled=$false
 }
 $results=@{}
 $jobs=@{}
 $mutex=$null
 $owned=$false
+$maintenanceFinalized=$false
+$priorTaskClear=$false
 $stagingDirectory=$null
 $script:dependencyPaths=@{}
 $script:TimedChoiceTimedOut=$false
@@ -490,6 +494,18 @@ function Get-BootMarker {
     if(-not $boot){throw 'LastBootUpTime unavailable.'}
     return ([datetime]$boot).ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)
 }
+function Clear-PriorWorkflowRestart {
+    # Enumerate root tasks with terminating errors; do not confuse denied access with absence.
+    $existing=@(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object {$_.TaskName -eq $taskName})
+    foreach($task in $existing){
+        Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false -ErrorAction Stop
+        $state.PriorRebootTaskCancelled=$true
+        Write-RunLine 'Cancelled previous combined-workflow reboot task; fresh approval will be required.' WARN
+    }
+    if(@(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object {$_.TaskName -eq $taskName}).Count){
+        throw 'Could not verify removal of prior workflow reboot task.'
+    }
+}
 function Set-RestartDecision {
     $evidence=Get-RestartEvidence
     $explicit=@($state.Windows.UpdateInventory | Where-Object {$_.RebootRequired -eq $true})
@@ -508,11 +524,49 @@ function Set-RestartDecision {
     if(-not $state.RebootEvidence.Count){
         $state.Reboot=if($evidence.Errors.Count){'NotScheduledNoVerifiedRequirement'}else{'NotRequired'}
         Write-RunLine 'No affirmative Windows restart requirement found. No automatic reboot will be scheduled.' OK
-        $existing=Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
-        if($existing){Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false -ErrorAction Stop;Write-RunLine 'Removed previous workflow reboot task.'}
         return
     }
     $state.RebootBootMarker=Get-BootMarker
+    $state.Reboot='AwaitingAdministratorApproval'
+    Write-RunLine 'Windows restart evidence found. No reboot task has been scheduled.' WARN
+}
+
+function Request-FinalRestartApproval {
+    if($state.Reboot -ne 'AwaitingAdministratorApproval'){return}
+    # Discard buffered keystrokes from earlier prompts so only a fresh affirmative
+    # response to the final question can authorize a reboot.
+    try{
+        for($i=0;$i -lt 256 -and [Console]::KeyAvailable;$i++){[void][Console]::ReadKey($true)}
+        if([Console]::KeyAvailable){throw 'Console input buffer could not be cleared.'}
+    }catch{
+        $state.Reboot='NotScheduledInputUnavailable'
+        $state.RebootDecisionLocal=(Get-Date).ToString('o')
+        Write-RunLine 'Final reboot approval input unavailable. No reboot scheduled.' WARN
+        return
+    }
+    Write-RunLine 'All update work and reports are complete. Closing this console now will not schedule a reboot.' OK
+    if(-not (Read-TimedChoice 'Would you like to schedule a reboot after 8 PM PC-local? (y/N)' $false 300)){
+        $state.Reboot=if($script:TimedChoiceTimedOut){'NotScheduledApprovalTimedOut'}else{'NotScheduledAdministratorDeclined'}
+        $state.RebootDecisionLocal=(Get-Date).ToString('o')
+        Write-RunLine 'No reboot scheduled. Administrator approval was not given.' OK
+        return
+    }
+    $state.RebootDecisionLocal=(Get-Date).ToString('o')
+    # Recheck boot and live evidence after the decision window.
+    if((Get-BootMarker) -ne $state.RebootBootMarker){
+        $state.Reboot='NotScheduledAlreadyRestarted'
+        Write-RunLine 'Windows has already restarted. No reboot scheduled.' OK
+        return
+    }
+    $fresh=Get-RestartEvidence
+    $state.RebootEvidence=@($fresh.Reasons)
+    $state.RebootCheckErrors=@($fresh.Errors)
+    if($state.WindowsUpdateRequestedRestart){$state.RebootEvidence+='Windows Update installation result explicitly requires reboot'}
+    if(-not $state.RebootEvidence.Count){
+        $state.Reboot='NotScheduledRequirementCleared'
+        Write-RunLine 'Restart evidence no longer present. No reboot scheduled.' OK
+        return
+    }
     Register-EveningRestart
 }
 
@@ -634,6 +688,10 @@ try{
     if($ScanOnly){Write-RunLine 'Audit-only mode: no changes made.'}
     elseif(Read-TimedChoice 'Do you want to do updates? (Y/n)' $true){
         $state.UpdateApproved=$true
+        # Cancel any prior task before starting maintenance, so closing the console at
+        # the final question cannot leave an old automatic task behind.
+        try{Clear-PriorWorkflowRestart;$priorTaskClear=$true}
+        catch{$state.Reboot='PriorTaskRemovalUnverified';Add-RunError ("Could not verify removal of previous reboot task; no new reboot will be scheduled: "+$_.Exception.Message)}
         $state.WindowsMode=if($script:TimedChoiceTimedOut){'All'}else{Read-WindowsMode}
         $engineMode=switch($state.WindowsMode){
             'All'{'All'}
@@ -671,11 +729,7 @@ try{
             elseif($state.Office.StatusCode -eq 2){Write-RunLine 'Office deferred, unsupported, at policy target, or not fully verified; review Office detail.' WARN}
         }
         Save-CombinedReport
-        if($NoScheduledReboot){$state.Reboot='SuppressedBySwitch';Write-RunLine 'Restart scheduling suppressed; existing scheduled tasks are not changed.' WARN}
-        else{
-            try{Set-RestartDecision}
-            catch{$state.Reboot='ScheduleFailed';Add-RunError ("Reboot scheduling failed: "+$_.Exception.Message)}
-        }
+        $maintenanceFinalized=$true
     }else{Write-RunLine 'Updates declined; no power changes, signout or reboot scheduled.'}
 }catch{
     try{Add-RunError ("Workflow failure: "+$_.Exception.Message+" | "+$_.ScriptStackTrace)}
@@ -695,13 +749,38 @@ try{
             }catch{Write-Host ("Worker finalization error: "+$_.Exception.Message) -ForegroundColor Red}
         }
     }
-    $state.CompletedLocal=(Get-Date).ToString('o')
-    try{Save-CombinedReport;Show-CombinedSummary}
-    catch{Write-Host ("Final summary/report failure: "+$_.Exception.Message) -ForegroundColor Red}
-    if($script:stagingDirectory -and -not $jobs.Count){
-        try{Remove-Item -LiteralPath $script:stagingDirectory -Recurse -Force -ErrorAction Stop}
-        catch{Write-Host ("Dependency cleanup failed: "+$_.Exception.Message) -ForegroundColor Yellow}
+    try{
+        # All update workers, dependency cleanup and final assessment precede the prompt.
+        if($script:stagingDirectory -and -not $jobs.Count){
+            try{Remove-Item -LiteralPath $script:stagingDirectory -Recurse -Force -ErrorAction Stop}
+            catch{Add-RunError ("Dependency cleanup failed: "+$_.Exception.Message)}
+        }
+        if($state.UpdateApproved -and $maintenanceFinalized -and -not $jobs.Count -and $priorTaskClear){
+            if($NoScheduledReboot){
+                $state.Reboot='SuppressedBySwitch'
+                Write-RunLine 'Final reboot question suppressed by -NoScheduledReboot. No reboot scheduled.'
+            }else{
+                try{Set-RestartDecision}
+                catch{$state.Reboot='NotScheduledAssessmentFailed';Add-RunError ("Reboot assessment failed: "+$_.Exception.Message)}
+            }
+        }elseif($state.UpdateApproved -and $state.Reboot -eq 'NotScheduled'){
+            $state.Reboot='NotScheduledMaintenanceIncomplete'
+        }
+        $state.CompletedLocal=(Get-Date).ToString('o')
+        # Persist completion before asking anything. If this checkpoint fails, do not schedule.
+        Save-CombinedReport
+        Show-CombinedSummary
+        if($state.Reboot -eq 'AwaitingAdministratorApproval'){
+            try{Request-FinalRestartApproval}
+            catch{$state.Reboot='ScheduleFailed';Add-RunError ("Reboot scheduling failed: "+$_.Exception.Message)}
+            # Only reboot-decision reporting remains after the question.
+            Save-CombinedReport
+            Write-RunLine ("FINAL REBOOT DECISION: {0} {1}" -f $state.Reboot,$state.RebootAtLocal)
+        }
+    }catch{
+        Write-Host ("Final summary/report failure: "+$_.Exception.Message) -ForegroundColor Red
+    }finally{
+        if($owned -and $mutex){$mutex.ReleaseMutex()}
+        if($mutex){$mutex.Dispose()}
     }
-    if($owned -and $mutex){$mutex.ReleaseMutex()}
-    if($mutex){$mutex.Dispose()}
 }

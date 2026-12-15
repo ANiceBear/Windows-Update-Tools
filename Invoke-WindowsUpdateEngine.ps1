@@ -12,16 +12,9 @@
     status, update policies and installer readiness before searching.
     Scans when possible even if installation is blocked. Does not change policies
     or service configuration. Stops at a WUA reboot boundary; rerun after reboot.
-    Reports interactive sessions using WTS, Security events, LogonUI, quser and Terminal Services history.
-    Inferred inactivity permits operator confirmation only, never automatic reboot.
-    Reports interactive sessions at completion. If a restart is indicated, offers
-    an operator-confirmed restart at or after 18:00 local time when all sessions
-    have been idle/locked/disconnected for at least 30 minutes.
-    When a reboot is indicated and no local/RDP user is logged on, automatically
-    requests an immediate normal restart at any local time after final safety checks.
-    Logged-on sessions require explicit confirmation. ScanOnly never restarts.
-    Always attempts to write a structured JSON report to LogDirectory before restart
-    and at completion; a failed JSON write prevents a script-initiated restart.
+    Reports restart requirements and advisories without initiating or scheduling a restart.
+    The combined controller owns the final optional evening reboot decision.
+    Always attempts to write a structured JSON report to LogDirectory at completion.
 .PARAMETER Mode
     Windows update selection: All, Software, or FeatureOnly.
 .PARAMETER ScanOnly
@@ -39,12 +32,9 @@
     Explicitly exits with a process status for unattended execution.
     By default returns a result object and leaves the calling console open.
 .PARAMETER NoRebootPrompt
-    Reports reboot suitability but suppresses interactive restart confirmation.
-    Also suppresses automatic restart. ScanOnly suppresses every restart;
-    ExitWithCode suppresses interactive confirmation only.
+    Retained for compatibility; standalone engine never initiates a restart.
 .PARAMETER NoAutoReboot
-    Disables automatic restart when no users are logged on; retains the
-    after-hours interactive confirmation for eligible logged-on sessions.
+    Retained for compatibility; standalone engine never initiates a restart.
 .PARAMETER PauseOnCompletion
     Waits for Enter after reporting results; use for a dedicated interactive window.
     Do not use with unattended execution.
@@ -837,133 +827,19 @@ function Save-PatchReport {
     }
 }
 
-function Request-PatchRestart {
-    param([switch]$RequireNoUsers)
-    $approvedSessions = @($script:RebootOpportunity.Sessions | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.Id,$_.Domain,$_.User,$_.LogonFileTime } | Sort-Object)
-    $restartSession = New-Object -ComObject Microsoft.Update.Session
-    $restartInstaller = $restartSession.CreateUpdateInstaller()
-    if ($restartInstaller.IsBusy) {
-        $script:RestartDecision = 'CancelledInstallerBusy'
-        Write-Log 'Restart cancelled: Windows Update installer is busy.' 'WARN'
-        return
-    }
-    $script:RebootOpportunity = Get-RebootOpportunity -Context 'Final restart check'
-    if (-not $script:RebootOpportunity.SessionCheckSucceeded -or
-        ($RequireNoUsers -and -not $script:RebootOpportunity.NoUsersConfirmed) -or
-        (-not $RequireNoUsers -and -not $script:RebootOpportunity.Eligible)) {
-        $script:RestartDecision = 'CancelledSessionOrTimeChanged'
-        Write-Log 'Restart cancelled: session state or time changed, or could not be verified.' 'WARN'
-        return
-    }
-    if (-not $RequireNoUsers) {
-        $currentSessions=@($script:RebootOpportunity.Sessions | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.Id,$_.Domain,$_.User,$_.LogonFileTime } | Sort-Object)
-        if (($approvedSessions -join ';') -ne ($currentSessions -join ';')) {
-            $script:RestartDecision='CancelledSessionIdentityChanged'
-            Write-Log 'Restart cancelled: session identity or logon changed after approval.' 'WARN'
-            return
-        }
-    }
-    $script:RestartDecision = 'RestartAuthorizedPendingRequest'
-    Write-Log 'Restart authorized. Saving JSON report before requesting normal restart without forced application closure.' 'WARN'
-    if ($RequireNoUsers) { Show-PatchSummary -Heading 'PATCHING SUMMARY | IMMEDIATE RESTART' }
-    else { Write-ConsoleSection 'RESTART APPROVED | FINAL SAFETY CHECKS' }
-    if (-not (Save-PatchReport -Phase 'BeforeRestartRequest')) {
-        $script:RestartDecision = 'CancelledJsonWriteFailed'
-        Write-Log 'Restart cancelled: could not persist the required JSON report.' 'ERROR'
-        return
-    }
-    # A second direct enumeration after report persistence narrows the login race.
-    if ($RequireNoUsers -and @(Get-InteractiveSessionSnapshot).Count -ne 0) {
-        $script:RestartDecision = 'CancelledUserLoggedOn'
-        Write-Log 'Automatic restart cancelled: a user logged on during final checks.' 'WARN'
-        return
-    }
-    # /t 0 avoids the implicit /f associated with a nonzero shutdown.exe timeout.
-    $output = & "$env:SystemRoot\System32\shutdown.exe" /r /t 0 2>&1
-    $code = $LASTEXITCODE
-    foreach ($line in $output) { Write-Log ([string]$line) }
-    if ($code -ne 0) { throw ('shutdown.exe returned exit code {0}.' -f $code) }
-    $script:RestartRequested = $true
-    $script:RestartDecision = 'RestartRequestAccepted'
-    Write-Log 'Windows accepted the restart request; restart completion is not verified.' 'WARN'
-    [void](Save-PatchReport -Phase 'RestartRequestAccepted')
-}
-
 function Invoke-RebootAssessment {
-    if ($NoRebootPrompt) {
-        $script:RestartDecision = 'SuppressedByControllerOrOperator'
-        Write-Log 'Restart suppressed by -NoRebootPrompt; no immediate restart or interactive confirmation.'
+    if($ScanOnly){
+        $script:RestartDecision='SuppressedScanOnly'
+        Write-Log 'Scan-only mode: no restart requested.'
         return
     }
-    $script:RebootOpportunity = Get-RebootOpportunity -Context 'Completion'
-    if ($ScanOnly) {
-        $script:RestartDecision = 'SuppressedScanOnly'
-        Write-Log 'Scan-only mode: no restart will be requested.'
-        return
+    if($script:RebootRequired -or $script:RebootAdvisory){
+        $script:RestartDecision='RestartReportedOnly'
+        Write-Log 'Restart requirement/advisory reported only. Use the combined controller for optional evening reboot scheduling.' 'WARN'
+    }else{
+        $script:RestartDecision='NoRestartIndicated'
+        Write-Log 'No restart requirement or advisory detected.'
     }
-    if (-not ($script:RebootRequired -or $script:RebootAdvisory)) {
-        $script:RestartDecision = 'NoRestartIndicated'
-        Write-Log 'No reboot requirement or advisory detected. No restart requested.'
-        return
-    }
-    if (-not $script:RebootOpportunity.SessionCheckSucceeded) {
-        $script:RestartDecision = 'SuppressedSessionCheckFailed'
-        Write-Log 'Cannot verify logged-on sessions; no restart requested.' 'WARN'
-        return
-    }
-    if ($script:RebootOpportunity.NoUsersConfirmed) {
-        if ($NoAutoReboot -or $NoRebootPrompt) {
-            $script:RestartDecision = 'SuppressedAutomaticRestart'
-            Write-Log 'No logged-on users; automatic restart suppressed by operator option.' 'WARN'
-            return
-        }
-        $script:RestartDecision = 'AutomaticImmediateRestart'
-        Write-Log 'Restart likely acceptable: no local or RDP users are logged on and a restart is indicated. Requesting immediate restart regardless of local time after final safety checks. Background tasks may still be running.' 'WARN'
-        Request-PatchRestart -RequireNoUsers
-        return
-    }
-    if (-not $script:RebootOpportunity.Eligible) {
-        $script:RestartDecision = 'Suppressed_' + $script:RebootOpportunity.Reason
-        return
-    }
-    if ($script:RebootOpportunity.UsesInferredEvidence) {
-        Write-Log 'After 18:00; all sessions meet the estimated inactivity threshold, but at least one uses inferred evidence. Continuous inactivity is not proven. Verify the signed-in user is not working before confirming.' 'WARN'
-    } else {
-        Write-Log 'Restart is likely acceptable: after 18:00 and all logged-on sessions have evidence of at least 30 minutes of inactivity, lock or disconnection.' 'WARN'
-    }
-    Write-Log 'A restart may finalize servicing. Confirm authorization, unsaved work and background tasks before approving.' 'WARN'
-    # SYSTEM/session 0 may have an attended remote PowerShell console.
-    # Unattended callers must use ExitWithCode or NoRebootPrompt.
-    if ($ExitWithCode -or $NoRebootPrompt) {
-        $script:RestartDecision = 'SuppressedInteractivePrompt'
-        Write-Log 'Interactive reboot prompt suppressed; no restart requested.' 'WARN'
-        return
-    }
-    $script:RestartDecision = 'WaitingForConfirmation'
-    if (-not (Save-PatchReport -Phase 'BeforeConfirmation')) {
-        $script:RestartDecision = 'CancelledJsonWriteFailed'
-        return
-    }
-    Show-PatchSummary -Heading 'PATCHING SUMMARY | REVIEW BEFORE RESTART'
-    Write-Host ''
-    Write-Host '  TECHNICIAN ACTION REQUIRED' -ForegroundColor Yellow
-    Write-Host ('  Target computer: {0}' -f $env:COMPUTERNAME) -ForegroundColor Yellow
-    Write-Host '  A restart will disconnect this remote session and may interrupt open work.'
-    Write-Host '  The script has checked local time, inactivity and session evidence.'
-    Write-Host '  Confirm authorization and that open work or background jobs can be interrupted.'
-    Write-Host '  REBOOT = approve now; Enter or any other response = decline.'
-    try { $answer = Read-Host '  Restart this PC now? Type REBOOT to confirm, or press Enter to decline' }
-    catch {
-        $script:RestartDecision = 'SuppressedPromptUnavailable'
-        Write-Log ('Confirmation input unavailable; no restart requested: {0}' -f $_.Exception.Message) 'WARN'
-        return
-    }
-    if ([string]$answer -notmatch '^\s*REBOOT\s*$') {
-        $script:RestartDecision = 'OperatorDeclined'
-        Write-Log 'Restart not approved. No restart requested.'
-        return
-    }
-    Request-PatchRestart
 }
 
 function Install-UpdateBatch {

@@ -2,7 +2,7 @@
 
 Modular PowerShell tools for auditing and installing Windows and Microsoft Office Click-to-Run updates on Windows workstations.
 
-**Version 2.0.6.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
+**Version 2.0.7.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
 
 ## Quick start
 
@@ -36,7 +36,7 @@ For an audit-only remote run, append -ScanOnly to the command. For controlled pr
 4. If a single verified interactive session exists, offer an optional signout (y/N). No response after 30 seconds declines. An approved signout provides a separate 30-second admin-console-only cancellation period. The executing session is never selected for signout.
 5. Change the active power plan's plugged-in settings: automatic sleep Never, automatic hibernate Never, lid-close action Do nothing. Use High Performance on AC-powered systems confirmed to have no battery; otherwise set AC Best Performance mode (Windows 11) or AC minimum/maximum CPU performance to 100% as a fallback. Battery settings, the Hibernate feature and Fast Startup remain unchanged. These AC settings persist after reboot.
 6. Start Windows and Office workers concurrently. No forced process termination or forced Office application shutdown. Windows respects the configured update source and stops at reboot boundaries. Office respects its configured channel, version and management policies.
-7. Summarize installed, failed, deferred and unverified results. Schedule a one-time non-forced reboot at 20:00:30 PC-local time or later only if affirmative Windows reboot evidence exists. Updates installed or an Office application restart alone do not justify rebooting. Check Windows Update Agent, registry indicators and Configuration Manager (if installed); recheck at task execution and skip if the computer already rebooted or evidence cleared (except an explicit same-boot WUA per-update restart result). A busy installer or open application can prevent the restart. No daytime catch-up.
+7. Summarize installed, failed, deferred and unverified results. Only after the final reports, summary and cleanup are complete, offer a one-time non-forced reboot at 20:00:30 PC-local time or later if affirmative Windows reboot evidence exists. Explicit administrator approval is required; the final prompt defaults to No after five minutes. Closing the console before approval creates no new reboot task. Approved maintenance runs cancel any prior task of this workflow before patching. Updates installed or an Office application restart alone do not justify rebooting. Check Windows Update Agent, registry indicators and Configuration Manager (if installed); recheck at task execution and skip if the computer already rebooted or evidence cleared (except an explicit same-boot WUA per-update restart result). A busy installer or open application can prevent the restart. No daytime catch-up.
 
 Keep laptops plugged in during maintenance. Power policies, Modern Standby, firmware and critical battery actions may override the AC settings. An older script that disabled hibernation or changed battery settings will not have those settings restored automatically.
 
@@ -64,7 +64,7 @@ No duplicate Windows Update wrapper scripts are required.
 .\Install-CombinedUpdates.ps1 -FeatureTitle '*25H2*'
 ```
 
-Run the Windows engine directly if needed (use -NoRebootPrompt to suppress its standalone reboot behavior):
+Run the Windows engine directly if needed (the standalone engine only reports reboot requirements and never initiates or schedules a reboot):
 
 ```powershell
 .\Invoke-WindowsUpdateEngine.ps1 -Mode All -NoRebootPrompt
@@ -89,3 +89,5 @@ This project makes persistent system changes when update approval is granted. Ba
 ## Update deferrals and notification behavior
 
 The audit and installer honor detected Group Policy, effective device MDM policy and local Windows Update pause/deferral settings. The guard conservatively applies restrictions from any detected source, checks target feature release/product and driver exclusions, and rechecks policy before download and installation. Day-based deferral uses WUA LastDeploymentChangeTime (last publication on the configured server, not guaranteed original Microsoft release); revisions can be deferred longer, and unreadable dates or policies defer affected updates rather than overriding them. The configured WUA source remains unchanged. All means eligible updates only; no policy values are modified. Office retains its own channel and update-policy checks. The controller sends no user-session notifications, including reboot, signout and signout cancellation popups. All advisories and countdowns are admin-console/log only. An explicitly approved signout may close unsaved work without warning. Quiet-mode Windows updates that declare possible user interaction are skipped, including drivers/firmware. Office is launched with displaylevel=false, forceappshutdown=false and a hidden process window. Native Windows, Office and driver notifications and shutdown/signout screens remain outside the script's full control; notification policies are not modified.
+
+The final reboot prompt is separate from the 30-second update/signout prompts. It is presented only when reboot evidence exists and maintenance finalization succeeded; it waits up to 300 seconds, defaults to No, and requires explicit administrator approval. -NoScheduledReboot skips this question. Audit-only and declined-update runs do not change existing tasks. Native Windows restart policies are not changed.
