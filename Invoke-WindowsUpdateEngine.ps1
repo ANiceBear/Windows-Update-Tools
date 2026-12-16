@@ -4,13 +4,13 @@
     Installs applicable Windows updates using the native Windows Update Agent.
 .DESCRIPTION
     Shared engine: All (normal software/drivers/firmware, no feature or unclassified upgrades), Software, SoftwareAndDrivers, DriversOnly or explicitly selected FeatureOnly.
-    Uses the configured update service and does not modify update policies.
+    Uses the configured update service; backs up/removes allowlisted disabling values before servicing.
     Includes optional and preview updates if offered and allowed by this mode.
     Installs regular software, drivers/firmware, and feature updates in separate
     batches where applicable. Exclusive updates are installed individually.
     Preflight reports WUA, CBS and other pending reboot indicators, service
     status, update policies and installer readiness before searching.
-    Scans when possible even if installation is blocked. Does not change policies
+    Scans when possible even if installation is blocked. Preserves other policies
     or service configuration. Stops at a WUA reboot boundary; rerun after reboot.
     Reports restart requirements and advisories without initiating or scheduling a restart.
     The combined controller owns the final optional evening reboot decision.
@@ -556,6 +556,7 @@ function Test-UpdateInstallReady {
 . (Join-Path $PSScriptRoot 'Get-InteractiveSessionSnapshot.ps1')
 . (Join-Path $PSScriptRoot 'Get-WindowsUpdatePolicy.ps1')
 $script:PolicySnapshot=$null
+$script:UpdateDisablePreInstall=$null
 $script:DeferralOverrideReasons=@{}
 $script:PolicyOverrideAvailability=@{}
 function Get-EnginePolicyBlockReason {
@@ -832,6 +833,7 @@ function New-PatchReport {
         NotAttemptedOrUnconfirmed = [Math]::Max(0,$selected.Count-$script:Installed-$script:Failed)
         UpdateInventory = @($script:UpdateInventory.ToArray())
         PolicySnapshot = $script:PolicySnapshot
+        UpdateDisablePreInstall = $script:UpdateDisablePreInstall
         DeferralOverride = [bool]$OverrideDeferrals
         DeferralOverrideReasons = $script:DeferralOverrideReasons
         PolicyDeferred = @($script:UpdateInventory | Where-Object {$_.PolicyReason}).Count
@@ -902,6 +904,13 @@ function Install-UpdateBatch {
     }
     Write-ConsoleSection ('UPDATE BATCH | {0} | {1} update(s)' -f $Name,$Entries.Count)
     Write-Log ('Starting batch {0} ({1} update(s)).' -f $Name, $Entries.Count)
+    $lateDisable=Get-WindowsUpdateDisableSnapshot
+    if(@($lateDisable.Findings|Where-Object {$_.Action -in @('RemoveValue','RepairService')}).Count){
+        $script:InstallBlockedReason='Update-disabling settings returned after WUA scan; rerun to remediate and create a fresh WUA session.'
+        foreach($finding in $lateDisable.Findings){Write-Log (Format-WindowsUpdateDisableFinding $finding) 'ERROR'}
+        $script:RunError=$true
+        return
+    }
     $policyNow=Get-WindowsUpdatePolicySnapshot
     $ready = New-Object -ComObject Microsoft.Update.UpdateColl
     $toDownload = New-Object -ComObject Microsoft.Update.UpdateColl
@@ -960,6 +969,13 @@ function Install-UpdateBatch {
     if ($ready.Count -eq 0) { return }
     if (-not (Test-UpdateInstallReady -Session $Session -Installer $installer -Context ('After download / before install ' + $Name))) {
         if (-not $script:RebootRequired) { $script:RunError = $true }
+        return
+    }
+    $lateDisable=Get-WindowsUpdateDisableSnapshot
+    if(@($lateDisable.Findings|Where-Object {$_.Action -in @('RemoveValue','RepairService')}).Count){
+        $script:InstallBlockedReason='Update-disabling settings returned after download; rerun to remediate before installation.'
+        foreach($finding in $lateDisable.Findings){Write-Log (Format-WindowsUpdateDisableFinding $finding) 'ERROR'}
+        $script:RunError=$true
         return
     }
     $policyNow=Get-WindowsUpdatePolicySnapshot
@@ -1032,6 +1048,24 @@ try {
     if ($script:RebootAdvisory) {
         Write-Log 'Registry reboot indicators detected. These may be stale or unrelated; WUA readiness will determine whether installation can proceed.' 'WARN'
     } else { Write-Log 'No registry reboot indicators found (see warnings for any unavailable checks).' }
+    $script:Stage='Checking update-disabling settings before WUA initialization'
+    $disable=Get-WindowsUpdateDisableSnapshot
+    foreach($finding in $disable.Findings){Write-Log (Format-WindowsUpdateDisableFinding $finding) 'ERROR'}
+    foreach($err in $disable.Errors){Write-Log ('[WU DISABLED] Inspection incomplete: '+$err) 'WARN'}
+    if($ScanOnly){$script:UpdateDisablePreInstall=[pscustomobject]@{Phase='ScanOnly';Before=$disable}}
+    else{
+        $script:UpdateDisablePreInstall=Repair-WindowsUpdateDisableSettings -Snapshot $disable -LogDirectory $LogDirectory -Phase 'PreInstall'
+        $fix=$script:UpdateDisablePreInstall
+        if($fix.BackupDirectory){Write-Log ('Registry backup: '+$fix.BackupDirectory)}
+        foreach($change in $fix.Changes){Write-Log $change}
+        if($fix.Restarted){Write-Log 'wuauserv restarted/started after registry remediation.'}
+        foreach($err in $fix.Errors){Write-Log ('[WU DISABLED] Remediation: '+$err) 'ERROR'}
+        foreach($finding in $fix.After.Findings){Write-Log (Format-WindowsUpdateDisableFinding $finding) 'ERROR'}
+        if($fix.Errors.Count -or @($fix.After.Findings|Where-Object {$_.Action -in @('RemoveValue','RepairService')}).Count){
+            $script:InstallBlockedReason='Update-disabling registry remediation incomplete; review report and retry.'
+            throw $script:InstallBlockedReason
+        }
+    }
     Write-UpdateEnvironment
     if ($script:ScanBlockedReason) {
         $script:InstallBlockedReason = $script:ScanBlockedReason
@@ -1221,5 +1255,5 @@ if ($PauseOnCompletion -and -not $ExitWithCode -and -not $script:RestartRequeste
     catch { Write-Log ('Pause unavailable: {0}' -f $_.Exception.Message) 'WARN' }
 }
 # Preserve existing structured output for callers; display summary above is host-only.
-$result | Select-Object -Property Computer,Mode,ScanOnly,ScanCompleted,Selected,Installed,FailedOrSkipped,NotAttemptedOrUnconfirmed,RebootRequired,RestartDecision,RestartRequested,StatusCode,JsonFile,JsonFailed,LogFile,LogFailed,InstallBlockedReason,UpdateInventory,PolicyDeferred,PolicySnapshot,DeferralOverride,DeferralOverrideReasons
+$result | Select-Object -Property Computer,Mode,ScanOnly,ScanCompleted,Selected,Installed,FailedOrSkipped,NotAttemptedOrUnconfirmed,RebootRequired,RestartDecision,RestartRequested,StatusCode,JsonFile,JsonFailed,LogFile,LogFailed,InstallBlockedReason,UpdateInventory,PolicyDeferred,PolicySnapshot,DeferralOverride,DeferralOverrideReasons,UpdateDisablePreInstall
 if ($ExitWithCode) { exit $statusCode }

@@ -34,7 +34,8 @@
     Recheck evidence and boot identity at task execution. No daytime catch-up or forced app closure.
     The scheduled action skips if WUA is busy or the combined workflow is still active.
     Group Policy, critical battery thresholds, firmware and Modern Standby may override power settings.
-    Logs and reports default to C:\UpdateLogs. Never changes update policy or exits the calling console.
+    Logs and reports default to C:\UpdateLogs. Backs up and removes allowlisted update-disabling values;
+    preserves update source, deferrals, target release, MDM ownership and restart policies. Never exits the calling console.
 .PARAMETER ScanOnly
     Audit only, no prompts, no power changes, no update or restart.
 .PARAMETER FeatureTitle
@@ -54,7 +55,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.11. Test on a representative workstation before fleet deployment.
+    Version 2.0.12. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -74,10 +75,11 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.11'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.12'; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     DeferralOverride=$false; DeferralOverrideFirstApproved=$false; DeferralOverrideSecondApproved=$false
     SessionAssessment=$null; SignOutDefaultYes=$false; FeatureUpdateApproved=$false
+    UpdateDisablePreAudit=$null
     PowerSnapshotFile=$null; PowerBackupFile=$null; OriginalPowerScheme=$null; TemporaryPowerScheme=$null
     PowerRestoration='NotNeeded'; PowerRestoredLocal=$null
     Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
@@ -278,6 +280,7 @@ function Receive-Worker {
         }else{
             $message=($item | Out-String -Width 240).TrimEnd()
         }
+        if($message -match '\[WU DISABLED\]'){$level='ALERT'}
         if($message){Write-RunLine $message $level $Name}
     }
 }
@@ -730,6 +733,8 @@ function Show-CombinedSummary {
     Write-RunLine ("Feature update approved: "+$state.FeatureUpdateApproved)
     Write-RunLine ("Deferral override approved: "+$state.DeferralOverride)
     Write-RunLine ("Signout: "+$state.SignOut)
+    if($state.UpdateDisablePreAudit -and $state.UpdateDisablePreAudit.BackupDirectory){Write-RunLine ("WU registry backup (pre-audit): "+$state.UpdateDisablePreAudit.BackupDirectory)}
+    if($state.Windows -and $state.Windows.UpdateDisablePreInstall.BackupDirectory){Write-RunLine ("WU registry backup (pre-install): "+$state.Windows.UpdateDisablePreInstall.BackupDirectory)}
     Write-RunLine ("Power restoration: "+$state.PowerRestoration)
     if($state.PowerSnapshotFile){Write-RunLine ("Power snapshot: "+$state.PowerSnapshotFile)}
     Write-RunLine ("Restart: {0} {1}" -f $state.Reboot,$state.RebootAtLocal)
@@ -764,6 +769,22 @@ try{
     . $script:dependencyPaths['Get-InteractiveSessionSnapshot.ps1']
     try{Invoke-OptionalSignOut}
     catch{$state.SignOut='SignOutError';Add-RunError ("Session assessment/signout failed: "+$_.Exception.Message)}
+    . $script:dependencyPaths['Get-WindowsUpdatePolicy.ps1']
+    Write-RunLine 'AUDIT | Windows Update disabling settings'
+    $disable=Get-WindowsUpdateDisableSnapshot
+    foreach($finding in $disable.Findings){Write-RunLine (Format-WindowsUpdateDisableFinding $finding) ALERT}
+    foreach($err in $disable.Errors){Write-RunLine ('[WU DISABLED] Inspection incomplete: '+$err) ALERT}
+    if(-not $disable.Findings.Count -and -not $disable.Errors.Count){Write-RunLine 'No known disabling settings detected.' OK}
+    if($ScanOnly){$state.UpdateDisablePreAudit=[pscustomobject]@{Phase='AuditReadOnly';Before=$disable}}
+    else{
+        $state.UpdateDisablePreAudit=Repair-WindowsUpdateDisableSettings -Snapshot $disable -LogDirectory $logDir -Phase 'PreAudit'
+        $fix=$state.UpdateDisablePreAudit
+        if($fix.BackupDirectory){Write-RunLine ('Registry backup: '+$fix.BackupDirectory)}
+        foreach($change in $fix.Changes){Write-RunLine $change OK}
+        if($fix.Restarted){Write-RunLine 'wuauserv restarted/started after registry remediation.' OK}
+        foreach($err in $fix.Errors){Add-RunError ('Windows Update remediation: '+$err)}
+        foreach($finding in $fix.After.Findings){Write-RunLine (Format-WindowsUpdateDisableFinding $finding) ALERT}
+    }
     Save-CombinedReport
     Start-Worker 'Audit' $script:dependencyPaths['Get-MissingWindowsUpdates.ps1'] @{PassThru=$true}
     Wait-Workers @('Audit')

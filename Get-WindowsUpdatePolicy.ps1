@@ -89,3 +89,148 @@ function Get-UpdatePolicyBlockReason {
     if($reasons.Count){return ($reasons|Sort-Object -Unique) -join '; '}
     return $null
 }
+
+
+# Known disabling values only. Never delete a policy tree, change update source,
+# edit MDM ownership/provider state, or clear pause/target/reboot policy.
+function Get-WindowsUpdateDisableSnapshot {
+    $roots=@(
+        @{Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate';Source='Policy';Writable=$true},
+        @{Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\WindowsUpdate';Source='Legacy policy';Writable=$true}
+    )
+    $errors=@();$findings=@()
+    $cache='HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\GPCache'
+    try{
+        if(Test-Path -LiteralPath $cache -ErrorAction Stop){
+            foreach($key in @(Get-ChildItem -LiteralPath $cache -ErrorAction Stop|Where-Object {$_.PSChildName -match '^CacheSet\d+$'})){
+                $roots+=@{Path=($cache+'\'+$key.PSChildName+'\WindowsUpdate');Source='GP cache';Writable=$true}
+            }
+        }
+    }catch{$errors+=('GP cache: '+$_.Exception.Message)}
+    $roots+=@{Path='HKLM:\SOFTWARE\Microsoft\PolicyManager\current\device\Update';Source='MDM effective policy';Writable=$false}
+    $locations=@()
+    foreach($root in $roots){
+        $locations+=$root
+        if($root.Source -ne 'MDM effective policy'){$locations+=@{Path=($root.Path+'\AU');Source=$root.Source;Writable=$root.Writable}}
+    }
+    $locations+=@{Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update';Source='Local automatic updates';Writable=$true}
+    foreach($loc in $locations){
+        try{
+            if(-not (Test-Path -LiteralPath $loc.Path -ErrorAction Stop)){continue}
+            $key=Get-Item -LiteralPath $loc.Path -ErrorAction Stop
+            $names=@($key.GetValueNames())
+            foreach($name in @('NoAutoUpdate','DisableWindowsUpdateAccess','SetDisableUXWUAccess','DisableUXWUAccess','AllowAutoUpdate','DoNotConnectToWindowsUpdateInternetLocations','AUOptions')){
+                if($name -notin $names){continue}
+                $value=$key.GetValue($name);$kind=[string]$key.GetValueKind($name)
+                $reason=$null;$action='ReportOnly'
+                switch($name){
+                    'NoAutoUpdate' {if([string]$value -eq '1'){$reason='Automatic updates disabled';if($loc.Writable -and $kind -eq 'DWord'){$action='RemoveValue'}}}
+                    'DisableWindowsUpdateAccess' {if([string]$value -eq '1'){$reason='Windows Update access restricted';if($loc.Writable -and $kind -eq 'DWord'){$action='RemoveValue'}}}
+                    'SetDisableUXWUAccess' {if([string]$value -eq '1'){$reason='Windows Update Settings UI restricted';if($loc.Writable -and $kind -eq 'DWord'){$action='RemoveValue'}}}
+                    'DisableUXWUAccess' {if([string]$value -eq '1'){$reason='Windows Update UI restricted';if($loc.Writable -and $kind -eq 'DWord'){$action='RemoveValue'}}}
+                    'AllowAutoUpdate' {if($loc.Source -eq 'MDM effective policy' -and [string]$value -eq '5'){$reason='MDM automatic updates disabled; correct at management source'}}
+                    'DoNotConnectToWindowsUpdateInternetLocations' {if([string]$value -eq '1'){$reason='Public update endpoints restricted; preserve managed source'}}
+                    'AUOptions' {if([string]$value -eq '1'){$reason='Legacy/unsupported automatic update option; review'}}
+                }
+                if($reason){$findings+=[pscustomobject]@{Path=$loc.Path;Name=$name;Value=$value;Kind=$kind;Source=$loc.Source;Reason=$reason;Action=$action}}
+            }
+        }catch{$errors+=($loc.Path+': '+$_.Exception.Message)}
+    }
+    try{
+        $wu='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+        $au=Get-ItemProperty -LiteralPath ($wu+'\AU') -ErrorAction SilentlyContinue
+        $server=Get-ItemProperty -LiteralPath $wu -ErrorAction SilentlyContinue
+        if($au -and [string]$au.UseWUServer -eq '1'){
+            $url=$null
+            if(-not [uri]::TryCreate([string]$server.WUServer,[UriKind]::Absolute,[ref]$url) -or $url.Scheme -notin @('http','https')){
+                $findings+=[pscustomobject]@{Path=$wu;Name='WUServer';Value=[string]$server.WUServer;Kind='String';Source='Policy';Reason='WSUS enabled but endpoint missing or invalid; correct source policy';Action='ReportOnly'}
+            }
+        }
+    }catch{$errors+=('WSUS check: '+$_.Exception.Message)}
+    foreach($service in @('wuauserv','BITS','CryptSvc','UsoSvc','DoSvc','TrustedInstaller')){
+        $path='HKLM:\SYSTEM\CurrentControlSet\Services\'+$service
+        try{
+            if(-not (Test-Path -LiteralPath $path -ErrorAction Stop)){
+                if($service -eq 'wuauserv'){$errors+='Windows Update service registry key missing'}
+                continue
+            }
+            $key=Get-Item -LiteralPath $path -ErrorAction Stop
+            if([string]$key.GetValue('Start') -eq '4'){
+                $action=if($service -eq 'wuauserv'){'RepairService'}else{'ReportOnly'}
+                $findings+=[pscustomobject]@{Path=$path;Name='Start';Value=4;Kind=[string]$key.GetValueKind('Start');Source='Service';Reason=($service+' service disabled');Action=$action}
+            }
+        }catch{$errors+=($path+': '+$_.Exception.Message)}
+    }
+    [pscustomobject]@{CheckedLocal=(Get-Date).ToString('o');Findings=@($findings);Errors=@($errors)}
+}
+function Format-WindowsUpdateDisableFinding {
+    param($Finding)
+    $value=if([string]::IsNullOrWhiteSpace([string]$Finding.Value)){'<blank>'}else{[string]$Finding.Value}
+    return ('[WU DISABLED] {0}\{1} = {2} | {3} | {4}' -f $Finding.Path,$Finding.Name,$value,$Finding.Reason,$Finding.Action)
+}
+function Repair-WindowsUpdateDisableSettings {
+    param($Snapshot,[string]$LogDirectory,[string]$Phase)
+    $result=[ordered]@{Phase=$Phase;Before=$Snapshot;BackupDirectory=$null;Changes=@();Errors=@();Restarted=$false;After=$null}
+    $targets=@($Snapshot.Findings|Where-Object {$_.Action -in @('RemoveValue','RepairService')})
+    try{
+        if($targets.Count){
+            if($Snapshot.Errors.Count){throw 'Registry inspection incomplete; no destructive remediation attempted.'}
+            $svc=Get-Service -Name wuauserv -ErrorAction Stop
+            if($svc.Status -eq 'Running'){
+                $session=New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop
+                if($session.CreateUpdateInstaller().IsBusy){throw 'WUA installer is busy; registry remediation and service restart deferred.'}
+            }elseif($svc.Status -ne 'Stopped'){throw "wuauserv is in transitional state $($svc.Status); retry later."}
+            $dir=Join-Path $LogDirectory ('WU-RegistryBackup-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8))
+            [void][IO.Directory]::CreateDirectory($dir)
+            $result.BackupDirectory=$dir
+            # All affected parent keys exported before changing even one value.
+            $n=0
+            foreach($path in @($targets|ForEach-Object{$_.Path}|Sort-Object -Unique)){
+                $n++
+                $regPath=$path -replace '^HKLM:\\','HKEY_LOCAL_MACHINE\'
+                $file=Join-Path $dir ('Key-{0:D2}.reg' -f $n)
+                $output=& "$env:SystemRoot\System32\reg.exe" export $regPath $file /y /reg:64 2>&1
+                $rc=$LASTEXITCODE
+                if($rc -ne 0 -or -not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -le 0){throw "Registry export failed for $path : $output"}
+            }
+            $manifest=Join-Path $dir 'OriginalValues.json'
+            [pscustomobject]@{Computer=$env:COMPUTERNAME;Phase=$Phase;CapturedLocal=(Get-Date).ToString('o');Values=$targets}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $manifest -Encoding UTF8 -ErrorAction Stop
+            $verified=Get-Content -LiteralPath $manifest -Raw -ErrorAction Stop|ConvertFrom-Json -ErrorAction Stop
+            if(@($verified.Values).Count -ne $targets.Count){throw 'Registry backup verification failed.'}
+            foreach($target in $targets){
+                try{
+                    $key=Get-Item -LiteralPath $target.Path -ErrorAction Stop
+                    if($target.Name -notin @($key.GetValueNames())){continue}
+                    if([string]$key.GetValue($target.Name) -ne [string]$target.Value -or [string]$key.GetValueKind($target.Name) -ne $target.Kind){throw 'Value changed since backup; not modifying it.'}
+                    if($target.Action -eq 'RepairService'){
+                        Set-Service -Name wuauserv -StartupType Manual -ErrorAction Stop
+                        if([int](Get-ItemProperty -LiteralPath $target.Path -Name Start -ErrorAction Stop).Start -ne 3){throw 'Could not verify Manual startup.'}
+                        $result.Changes+=($target.Path+'\Start: 4 -> 3')
+                    }else{
+                        Remove-ItemProperty -LiteralPath $target.Path -Name $target.Name -ErrorAction Stop
+                        if($target.Name -in @((Get-Item -LiteralPath $target.Path -ErrorAction Stop).GetValueNames())){throw 'Value still present or reapplied.'}
+                        $result.Changes+=($target.Path+'\'+$target.Name+': removed')
+                    }
+                }catch{$result.Errors+=($target.Path+'\'+$target.Name+': '+$_.Exception.Message)}
+            }
+            # Recheck busy state before a restart; never force-stop dependent services.
+            if($result.Changes.Count){
+                $svc=Get-Service -Name wuauserv -ErrorAction Stop
+                if($svc.Status -eq 'Running'){
+                    $session=New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop
+                    if($session.CreateUpdateInstaller().IsBusy){throw 'WUA became busy; service restart deferred.'}
+                    Restart-Service -Name wuauserv -ErrorAction Stop
+                }elseif($svc.Status -eq 'Stopped'){Start-Service -Name wuauserv -ErrorAction Stop}
+                else{throw "wuauserv is in transitional state $($svc.Status); restart deferred."}
+                (Get-Service -Name wuauserv -ErrorAction Stop).WaitForStatus('Running',[TimeSpan]::FromSeconds(30))
+                $result.Restarted=$true
+            }
+        }
+    }catch{$result.Errors+=$_.Exception.Message}
+    $result.After=Get-WindowsUpdateDisableSnapshot
+    if($result.BackupDirectory){
+        try{[pscustomobject]$result|ConvertTo-Json -Depth 12|Set-Content -LiteralPath (Join-Path $result.BackupDirectory 'RemediationResult.json') -Encoding UTF8 -ErrorAction Stop}
+        catch{$result.Errors+=('Could not save remediation result: '+$_.Exception.Message)}
+    }
+    [pscustomobject]$result
+}

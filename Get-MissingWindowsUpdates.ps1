@@ -352,6 +352,7 @@ $script:AuditSummary = [ordered]@{
     DeferredUpdates = @()
     PolicyInventoryComplete = $false
     InstallerBlockers = @()
+    UpdateDisableSnapshot = $null
     OfficeText = 'Unknown - audit not completed'
     OfficeColor = 'Yellow'
     OfficeAction = $null
@@ -505,6 +506,9 @@ $ErrorActionPreference = 'Stop'
 $stage = 'Initializing Windows Update Agent'
 try {
     Write-Host ('WINDOWS UPDATE AUDIT | {0}' -f $env:COMPUTERNAME) -ForegroundColor Cyan
+    $script:AuditSummary.UpdateDisableSnapshot=Get-WindowsUpdateDisableSnapshot
+    foreach($finding in $script:AuditSummary.UpdateDisableSnapshot.Findings){Write-Host (Format-WindowsUpdateDisableFinding $finding) -ForegroundColor Red}
+    foreach($err in $script:AuditSummary.UpdateDisableSnapshot.Errors){Write-Host ('[WU DISABLED] Inspection incomplete: '+$err) -ForegroundColor Red}
     Write-Host 'Scanning configured update source (including optional updates)...'
 
     $session = New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop
@@ -645,5 +649,5 @@ Invoke-OfficeAudit
 Write-FinalAuditSummary
 
 if($PassThru){
-    [pscustomobject]@{AuditResult=$true;WindowsText=$script:AuditSummary.WindowsText;OfficeText=$script:AuditSummary.OfficeText;WindowsAction=$script:AuditSummary.WindowsAction;OfficeAction=$script:AuditSummary.OfficeAction;DeferredUpdates=@($script:AuditSummary.DeferredUpdates);PolicyInventoryComplete=$script:AuditSummary.PolicyInventoryComplete;InstallerBlockers=@($script:AuditSummary.InstallerBlockers)}
+    [pscustomobject]@{AuditResult=$true;WindowsText=$script:AuditSummary.WindowsText;OfficeText=$script:AuditSummary.OfficeText;WindowsAction=$script:AuditSummary.WindowsAction;OfficeAction=$script:AuditSummary.OfficeAction;DeferredUpdates=@($script:AuditSummary.DeferredUpdates);PolicyInventoryComplete=$script:AuditSummary.PolicyInventoryComplete;InstallerBlockers=@($script:AuditSummary.InstallerBlockers);UpdateDisableSnapshot=$script:AuditSummary.UpdateDisableSnapshot}
 }
