@@ -80,7 +80,7 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.13'; RunMode=$RunMode; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.14'; RunMode=$RunMode; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     DeferralOverride=$false; DeferralOverrideFirstApproved=$false; DeferralOverrideSecondApproved=$false
     SessionAssessment=$null; SignOutDefaultYes=$false; FeatureUpdateApproved=$false
@@ -287,7 +287,7 @@ function Receive-Worker {
         }
         if($message -match '\[WU DISABLED\]'){$level='ALERT'}
         if($message){
-            $show=$compact -and $Name -eq 'Windows' -and $message -match 'Installing update:|Installed:|Installation failed/incomplete:|Download failed/incomplete:|QUIET MODE SKIP|Preparing update:|Registry restoration error:'
+            $show=$compact -and $Name -eq 'Windows' -and $message -match 'Installing update:|Installed:|Installation failed/incomplete:|Download failed/incomplete:|Installation not started:|Download not started:|Installation unconfirmed:|Download unconfirmed:|ERROR during Installing batch|ERROR during Downloading batch|Preparing update:|Registry restoration error:'
             Write-RunLine $message $level $Name -CompactVisible:$show
         }
     }
@@ -706,11 +706,19 @@ finally{if($owned -and $m){$m.ReleaseMutex()};if($m){$m.Dispose()}}
     Write-RunLine "Task: $taskName | No forced closure, no daytime catch-up. A busy installer or blocking app can prevent restart." WARN
     Write-RunLine 'Reboot schedule is logged only; no user notification popup is sent.'
 }
+function Get-WindowsOutcomeSummary {
+    param($Windows)
+    # Compatibility with preceding engine/report versions.
+    if($Windows.PSObject.Properties['Failed'] -and $Windows.PSObject.Properties['Skipped']){
+        return ('{0} failed | {1} skipped' -f $Windows.Failed,$Windows.Skipped)
+    }
+    return ('{0} failed/skipped (legacy report)' -f $Windows.FailedOrSkipped)
+}
 function Show-CombinedSummary {
     if($compact){
         if($state.Windows){
             $w=$state.Windows
-            Write-RunLine ('Windows: {0} installed | {1} failed/skipped | {2} deferred | {3} unconfirmed' -f $w.Installed,$w.FailedOrSkipped,$w.PolicyDeferred,$w.NotAttemptedOrUnconfirmed) -CompactVisible
+            Write-RunLine ('Windows: {0} installed | {1} | {2} policy deferred | {3} unconfirmed' -f $w.Installed,(Get-WindowsOutcomeSummary $w),$w.PolicyDeferred,$w.NotAttemptedOrUnconfirmed) -CompactVisible
             if($w.InstallBlockedReason){Write-RunLine ('Windows: '+$w.InstallBlockedReason) WARN -CompactVisible}
         }else{Write-RunLine 'Windows: result unavailable' WARN -CompactVisible}
         if($state.Office){Write-RunLine ('Office: {0} ({1} -> {2})' -f $state.Office.Status,$state.Office.BeforeBuild,$state.Office.AfterBuild) -CompactVisible}
@@ -729,7 +737,7 @@ function Show-CombinedSummary {
     }
     if($state.Windows){
         $w=$state.Windows
-        Write-RunLine ("Windows: {0} installed | {1} failed/skipped | {2} not attempted/unconfirmed | reboot required: {3}" -f $w.Installed,$w.FailedOrSkipped,$w.NotAttemptedOrUnconfirmed,$w.RebootRequired)
+        Write-RunLine ("Windows: {0} installed | {1} | {2} not attempted/unconfirmed | reboot required: {3}" -f $w.Installed,(Get-WindowsOutcomeSummary $w),$w.NotAttemptedOrUnconfirmed,$w.RebootRequired)
         $installed=@($w.UpdateInventory | Where-Object {$_.Selected -and $_.Outcome -eq 'Installed'})
         $failed=@($w.UpdateInventory | Where-Object {$_.Selected -and $_.Outcome -match 'Failed|Skipped'})
         if($installed.Count){
@@ -870,7 +878,7 @@ try{
         if($running.Count){Wait-Workers $running}
         if($results.ContainsKey('Windows')){
             $state.Windows=$results['Windows']
-            if($state.Windows.StatusCode -eq 1){Add-RunError 'Windows reported errors; see per-update details and Windows JSON.'}
+            if($state.Windows.StatusCode -eq 1){Add-RunError 'Windows reported errors or incomplete updates; see per-update details and Windows JSON.'}
             if($state.Windows.PolicyDeferred -gt 0){Write-RunLine ("Windows updates deferred by policy: "+$state.Windows.PolicyDeferred) WARN}
             if($state.Windows.NotAttemptedOrUnconfirmed -gt 0){Write-RunLine 'Some Windows updates were deferred or unconfirmed; review policy and readiness before retrying.' WARN}
         }
