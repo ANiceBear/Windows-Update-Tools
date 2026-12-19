@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Shared read-only policy guard; dot-source from audit and installer.
+# Shared policy guard and reversible update-block remediation; dot-source from audit and installer.
 function Get-WindowsUpdatePolicySnapshot {
     $sources=@(
         @{Name='GroupPolicy';Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'},
@@ -91,9 +91,9 @@ function Get-UpdatePolicyBlockReason {
 }
 
 
-# Known disabling values only. Never delete a policy tree, change update source,
-# edit MDM ownership/provider state, or clear pause/target/reboot policy.
+# Known disabling values only. Never delete policy trees or edit MDM provider state.
 function Get-WindowsUpdateDisableSnapshot {
+    param([switch]$OverrideTiming)
     $roots=@(
         @{Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate';Source='Policy';Writable=$true},
         @{Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\WindowsUpdate';Source='Legacy policy';Writable=$true}
@@ -114,12 +114,14 @@ function Get-WindowsUpdateDisableSnapshot {
         if($root.Source -ne 'MDM effective policy'){$locations+=@{Path=($root.Path+'\AU');Source=$root.Source;Writable=$root.Writable}}
     }
     $locations+=@{Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update';Source='Local automatic updates';Writable=$true}
+    $locations+=@{Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer';Source='Legacy Explorer policy';Writable=$true}
     foreach($loc in $locations){
         try{
             if(-not (Test-Path -LiteralPath $loc.Path -ErrorAction Stop)){continue}
             $key=Get-Item -LiteralPath $loc.Path -ErrorAction Stop
             $names=@($key.GetValueNames())
-            foreach($name in @('NoAutoUpdate','DisableWindowsUpdateAccess','SetDisableUXWUAccess','DisableUXWUAccess','AllowAutoUpdate','DoNotConnectToWindowsUpdateInternetLocations','AUOptions')){
+            foreach($name in @('NoAutoUpdate','DisableWindowsUpdateAccess','SetDisableUXWUAccess','DisableUXWUAccess','AllowAutoUpdate','DoNotConnectToWindowsUpdateInternetLocations','AUOptions','AllowUpdateService','NoWindowsUpdate')){
+                if($loc.Source -eq 'Legacy Explorer policy' -and $name -ne 'NoWindowsUpdate'){continue}
                 if($name -notin $names){continue}
                 $value=$key.GetValue($name);$kind=[string]$key.GetValueKind($name)
                 $reason=$null;$action='ReportOnly'
@@ -130,11 +132,31 @@ function Get-WindowsUpdateDisableSnapshot {
                     'DisableUXWUAccess' {if([string]$value -eq '1'){$reason='Windows Update UI restricted';if($loc.Writable -and $kind -eq 'DWord'){$action='RemoveValue'}}}
                     'AllowAutoUpdate' {if($loc.Source -eq 'MDM effective policy' -and [string]$value -eq '5'){$reason='MDM automatic updates disabled; correct at management source'}}
                     'DoNotConnectToWindowsUpdateInternetLocations' {if([string]$value -eq '1'){$reason='Public update endpoints restricted; preserve managed source'}}
-                    'AUOptions' {if([string]$value -eq '1'){$reason='Legacy/unsupported automatic update option; review'}}
+                    'AUOptions' {if([string]$value -eq '1'){$reason='Legacy/unsupported automatic update option';if($loc.Writable -and $kind -eq 'DWord'){$action='RemoveValue'}}}
+                    'NoWindowsUpdate' {if([string]$value -eq '1'){$reason='Legacy Windows Update restriction';if($loc.Writable -and $kind -eq 'DWord'){$action='RemoveValue'}}}
+                    'AllowUpdateService' {if([string]$value -eq '0'){$reason='Update service restricted; correct at management source'}}
                 }
                 if($reason){$findings+=[pscustomobject]@{Path=$loc.Path;Name=$name;Value=$value;Kind=$kind;Source=$loc.Source;Reason=$reason;Action=$action}}
             }
         }catch{$errors+=($loc.Path+': '+$_.Exception.Message)}
+    }
+    if($OverrideTiming){
+        # Force (non-feature) temporarily clears only writable quality/global timing and driver exclusion values.
+        $timingRoots=@($roots|Where-Object {$_.Writable})+@(@{Path='HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings';Source='Local settings';Writable=$true})
+        $timingNames=@('DeferQualityUpdates','DeferQualityUpdatesPeriodInDays','PauseQualityUpdates','PauseQualityUpdatesStartTime','PauseQualityUpdatesEndTime','PauseUpdatesStartTime','PauseUpdatesExpiryTime','ExcludeWUDriversInQualityUpdate')
+        foreach($loc in $timingRoots){
+            try{
+                if(-not (Test-Path -LiteralPath $loc.Path -ErrorAction Stop)){continue}
+                $key=Get-Item -LiteralPath $loc.Path -ErrorAction Stop
+                foreach($name in $timingNames){
+                    if($name -notin @($key.GetValueNames())){continue}
+                    $kind=[string]$key.GetValueKind($name);$value=$key.GetValue($name)
+                    if($kind -notin @('DWord','String')){continue}
+                    if([string]$value -in @('','0')){continue}
+                    $findings+=[pscustomobject]@{Path=$loc.Path;Name=$name;Value=$value;Kind=$kind;Source=$loc.Source;Reason='Force-mode timing/driver exclusion override';Action='RemoveValue'}
+                }
+            }catch{$errors+=($loc.Path+': '+$_.Exception.Message)}
+        }
     }
     try{
         $wu='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
@@ -143,7 +165,16 @@ function Get-WindowsUpdateDisableSnapshot {
         if($au -and [string]$au.UseWUServer -eq '1'){
             $url=$null
             if(-not [uri]::TryCreate([string]$server.WUServer,[UriKind]::Absolute,[ref]$url) -or $url.Scheme -notin @('http','https')){
-                $findings+=[pscustomobject]@{Path=$wu;Name='WUServer';Value=[string]$server.WUServer;Kind='String';Source='Policy';Reason='WSUS enabled but endpoint missing or invalid; correct source policy';Action='ReportOnly'}
+                $findings+=[pscustomobject]@{Path=$wu;Name='WUServer';Value=[string]$server.WUServer;Kind='String';Source='Policy';Reason='WSUS enabled but endpoint missing or invalid';Action='ReportOnly'}
+                # Only an objectively invalid/blank WSUS endpoint can justify temporarily
+                # falling back to the normal public source. Never redirect a valid WSUS.
+                $auKey=Get-Item -LiteralPath ($wu+'\AU') -ErrorAction Stop
+                if([string]$auKey.GetValueKind('UseWUServer') -eq 'DWord'){
+                    $findings+=[pscustomobject]@{Path=($wu+'\AU');Name='UseWUServer';Value=1;Kind='DWord';Source='Policy';Reason='Invalid WSUS endpoint prevents configured scan';Action='RemoveValue'}
+                    foreach($entry in @($findings|Where-Object {$_.Path -eq $wu -and $_.Name -eq 'DoNotConnectToWindowsUpdateInternetLocations' -and $_.Kind -eq 'DWord'})){
+                        $entry.Action='RemoveValue';$entry.Reason='Public fallback blocked while WSUS endpoint is invalid'
+                    }
+                }
             }
         }
     }catch{$errors+=('WSUS check: '+$_.Exception.Message)}
@@ -156,7 +187,7 @@ function Get-WindowsUpdateDisableSnapshot {
             }
             $key=Get-Item -LiteralPath $path -ErrorAction Stop
             if([string]$key.GetValue('Start') -eq '4'){
-                $action=if($service -eq 'wuauserv'){'RepairService'}else{'ReportOnly'}
+                $action=if([string]$key.GetValueKind('Start') -eq 'DWord'){'RepairService'}else{'ReportOnly'}
                 $findings+=[pscustomobject]@{Path=$path;Name='Start';Value=4;Kind=[string]$key.GetValueKind('Start');Source='Service';Reason=($service+' service disabled');Action=$action}
             }
         }catch{$errors+=($path+': '+$_.Exception.Message)}
@@ -169,8 +200,8 @@ function Format-WindowsUpdateDisableFinding {
     return ('[WU DISABLED] {0}\{1} = {2} | {3} | {4}' -f $Finding.Path,$Finding.Name,$value,$Finding.Reason,$Finding.Action)
 }
 function Repair-WindowsUpdateDisableSettings {
-    param($Snapshot,[string]$LogDirectory,[string]$Phase)
-    $result=[ordered]@{Phase=$Phase;Before=$Snapshot;BackupDirectory=$null;Changes=@();Errors=@();Restarted=$false;After=$null}
+    param($Snapshot,[string]$LogDirectory,[string]$Phase,[switch]$OverrideTiming)
+    $result=[ordered]@{Phase=$Phase;Before=$Snapshot;BackupDirectory=$null;Changes=@();Errors=@();Restarted=$false;After=$null;Modified=@();OriginalValues=@()}
     $targets=@($Snapshot.Findings|Where-Object {$_.Action -in @('RemoveValue','RepairService')})
     try{
         if($targets.Count){
@@ -197,24 +228,28 @@ function Repair-WindowsUpdateDisableSettings {
             [pscustomobject]@{Computer=$env:COMPUTERNAME;Phase=$Phase;CapturedLocal=(Get-Date).ToString('o');Values=$targets}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $manifest -Encoding UTF8 -ErrorAction Stop
             $verified=Get-Content -LiteralPath $manifest -Raw -ErrorAction Stop|ConvertFrom-Json -ErrorAction Stop
             if(@($verified.Values).Count -ne $targets.Count){throw 'Registry backup verification failed.'}
+            $result.OriginalValues=@($targets)
             foreach($target in $targets){
                 try{
                     $key=Get-Item -LiteralPath $target.Path -ErrorAction Stop
                     if($target.Name -notin @($key.GetValueNames())){continue}
                     if([string]$key.GetValue($target.Name) -ne [string]$target.Value -or [string]$key.GetValueKind($target.Name) -ne $target.Kind){throw 'Value changed since backup; not modifying it.'}
                     if($target.Action -eq 'RepairService'){
-                        Set-Service -Name wuauserv -StartupType Manual -ErrorAction Stop
+                        $serviceName=Split-Path -Path $target.Path -Leaf
+                        Set-Service -Name $serviceName -StartupType Manual -ErrorAction Stop
+                        $result.Modified+= $target
                         if([int](Get-ItemProperty -LiteralPath $target.Path -Name Start -ErrorAction Stop).Start -ne 3){throw 'Could not verify Manual startup.'}
                         $result.Changes+=($target.Path+'\Start: 4 -> 3')
                     }else{
                         Remove-ItemProperty -LiteralPath $target.Path -Name $target.Name -ErrorAction Stop
+                        $result.Modified+= $target
                         if($target.Name -in @((Get-Item -LiteralPath $target.Path -ErrorAction Stop).GetValueNames())){throw 'Value still present or reapplied.'}
                         $result.Changes+=($target.Path+'\'+$target.Name+': removed')
                     }
                 }catch{$result.Errors+=($target.Path+'\'+$target.Name+': '+$_.Exception.Message)}
             }
             # Recheck busy state before a restart; never force-stop dependent services.
-            if($result.Changes.Count){
+            if($result.Modified.Count){
                 $svc=Get-Service -Name wuauserv -ErrorAction Stop
                 if($svc.Status -eq 'Running'){
                     $session=New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop
@@ -227,10 +262,42 @@ function Repair-WindowsUpdateDisableSettings {
             }
         }
     }catch{$result.Errors+=$_.Exception.Message}
-    $result.After=Get-WindowsUpdateDisableSnapshot
+    $result.After=Get-WindowsUpdateDisableSnapshot -OverrideTiming:$OverrideTiming
     if($result.BackupDirectory){
         try{[pscustomobject]$result|ConvertTo-Json -Depth 12|Set-Content -LiteralPath (Join-Path $result.BackupDirectory 'RemediationResult.json') -Encoding UTF8 -ErrorAction Stop}
         catch{$result.Errors+=('Could not save remediation result: '+$_.Exception.Message)}
+    }
+    [pscustomobject]$result
+}
+
+# Restore only values changed by this pass. A newer nonmatching external policy
+# is preserved and reported rather than overwritten. The original manifest
+# and parent-key exports also survive termination or power loss.
+function Restore-WindowsUpdateDisableSettings {
+    param($Repair)
+    $result=[ordered]@{Restored=@();Errors=@();BackupDirectory=$null}
+    if(-not $Repair){return [pscustomobject]$result}
+    $result.BackupDirectory=$Repair.BackupDirectory
+    foreach($target in @($Repair.Modified)){
+        try{
+            $key=Get-Item -LiteralPath $target.Path -ErrorAction Stop
+            $exists=$target.Name -in @($key.GetValueNames())
+            if($exists -and [string]$key.GetValue($target.Name) -eq [string]$target.Value -and [string]$key.GetValueKind($target.Name) -eq $target.Kind){continue}
+            if($target.Action -eq 'RepairService'){
+                if(-not $exists -or [string]$key.GetValue('Start') -ne '3'){throw 'Service startup changed externally; preserving current setting.'}
+                Set-Service -Name (Split-Path -Path $target.Path -Leaf) -StartupType Disabled -ErrorAction Stop
+            }else{
+                if($exists){throw 'Value changed externally; preserving newer setting.'}
+                New-ItemProperty -LiteralPath $target.Path -Name $target.Name -Value $target.Value -PropertyType $target.Kind -ErrorAction Stop|Out-Null
+            }
+            $key=Get-Item -LiteralPath $target.Path -ErrorAction Stop
+            if($target.Name -notin @($key.GetValueNames()) -or [string]$key.GetValue($target.Name) -ne [string]$target.Value -or [string]$key.GetValueKind($target.Name) -ne $target.Kind){throw 'Original value could not be verified.'}
+            $result.Restored+=($target.Path+'\'+$target.Name)
+        }catch{$result.Errors+=($target.Path+'\'+$target.Name+': '+$_.Exception.Message)}
+    }
+    if($result.BackupDirectory){
+        try{[pscustomobject]$result|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $result.BackupDirectory 'RestorationResult.json') -Encoding UTF8 -ErrorAction Stop}
+        catch{$result.Errors+=('Could not save restoration result: '+$_.Exception.Message)}
     }
     [pscustomobject]$result
 }

@@ -4,6 +4,7 @@
     Audits and updates Windows and Microsoft Office, then optionally offers an evening restart.
 .DESCRIPTION
     Main controller for separate audit, Office, and Windows Update engines.
+    RunMode Fast, Force, and Feature are unattended; Interactive is the default.
     Run locally, elevated, in 64-bit Windows PowerShell 5.1 or as SYSTEM.
     Temporary AC power and session checks/signout precede the audit; then approve updates.
     Inactive over 2h after 18:00 or over 12h at any time defaults signout Yes only with verified evidence.
@@ -60,6 +61,7 @@
 [CmdletBinding()]
 param(
     [switch]$ScanOnly,
+    [ValidateSet('Interactive','Fast','Force','Feature')][string]$RunMode='Interactive',
     [string]$FeatureTitle='*',
     [ValidateRange(1,120)][int]$OfficeTimeoutMinutes=30,
     [switch]$NoSignOutPrompt,
@@ -69,17 +71,20 @@ param(
     [uri]$ScriptBaseUri
 )
 $ErrorActionPreference='Stop'
+if($ScanOnly -and $RunMode -ne 'Interactive'){throw '-ScanOnly cannot be combined with an unattended RunMode.'}
+if($RunMode -eq 'Force' -and $NoScheduledReboot){throw '-NoScheduledReboot conflicts with Force mode.'}
+$compact=$RunMode -ne 'Interactive'
 $stamp='{0:yyyyMMdd-HHmmss-fff}-{1}' -f (Get-Date),$PID
 $logDir=$LogDirectory
 $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.12'; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.13'; RunMode=$RunMode; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     DeferralOverride=$false; DeferralOverrideFirstApproved=$false; DeferralOverrideSecondApproved=$false
     SessionAssessment=$null; SignOutDefaultYes=$false; FeatureUpdateApproved=$false
-    UpdateDisablePreAudit=$null
+    UpdateDisablePreAudit=$null; UpdateDisableRestoration=$null
     PowerSnapshotFile=$null; PowerBackupFile=$null; OriginalPowerScheme=$null; TemporaryPowerScheme=$null
     PowerRestoration='NotNeeded'; PowerRestoredLocal=$null
     Windows=$null; Office=$null; Errors=@(); Reboot='NotScheduled'; RebootAtLocal=$null
@@ -99,10 +104,10 @@ $script:TimedChoiceTimedOut=$false
 $script:ExplicitScriptDirectory=$PSBoundParameters.ContainsKey('ScriptDirectory')
 
 function Write-RunLine {
-    param([string]$Message,[string]$Level='INFO',[string]$Source='MAIN')
+    param([string]$Message,[string]$Level='INFO',[string]$Source='MAIN',[switch]$CompactVisible)
     $line='{0:yyyy-MM-dd HH:mm:ss} [{1,-7}] [{2,-7}] {3}' -f (Get-Date),$Source,$Level,$Message
     $color=switch($Level){'ERROR'{'Red'} 'ALERT'{'Red'} 'WARN'{'Yellow'} 'OK'{'Green'} default{'Gray'}}
-    Write-Host $line -ForegroundColor $color
+    if(-not $compact -or $CompactVisible -or ($Source -eq 'MAIN' -and $Level -eq 'ERROR')){Write-Host $line -ForegroundColor $color}
     Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8 -ErrorAction Stop
 }
 function Add-RunError {
@@ -281,7 +286,10 @@ function Receive-Worker {
             $message=($item | Out-String -Width 240).TrimEnd()
         }
         if($message -match '\[WU DISABLED\]'){$level='ALERT'}
-        if($message){Write-RunLine $message $level $Name}
+        if($message){
+            $show=$compact -and $Name -eq 'Windows' -and $message -match 'Installing update:|Installed:|Installation failed/incomplete:|Download failed/incomplete:|QUIET MODE SKIP|Preparing update:|Registry restoration error:'
+            Write-RunLine $message $level $Name -CompactVisible:$show
+        }
     }
 }
 function Wait-Workers {
@@ -327,11 +335,26 @@ function Invoke-OptionalSignOut {
         $away=if($s.AwayMinutes -ge 0){'{0:N1} hours' -f ($s.AwayMinutes/60)}else{'unknown'}
         Write-RunLine ("Session {0}\{1} | {2}/{3} | away {4} | {5}" -f $s.Domain,$s.User,$s.StateName,$s.LockName,$away,$s.ActivityBasis)
     }
-    if($ScanOnly -or $NoSignOutPrompt){$state.SignOut='PromptSuppressed';return}
+    if($ScanOnly -or $NoSignOutPrompt -or $RunMode -in @('Fast','Feature')){$state.SignOut='PromptSuppressed';return}
     if($assessment.Conflicts.Count){$state.SignOut='ConflictingSessionEvidence';Write-RunLine ('Session inventory conflict; no signout: '+($assessment.Conflicts -join '; ')) WARN;return}
     if($sessions.Count -ne 1){$state.SignOut='MultipleSessions';Write-RunLine 'Multiple sessions detected; no automatic selection or bulk signout.' WARN;return}
     $target=$sessions[0]
     if($target.Id -eq (Get-Process -Id $PID).SessionId -or $target.LogonFileTime -le 0){$state.SignOut='ExecutingSessionOrUnverifiedIdentity';Write-RunLine 'Cannot safely sign out executing or unverified session. Use a SYSTEM/RMM console.' WARN;return}
+    if($RunMode -eq 'Force'){
+        if(-not $target.Confirmed -or $target.AwayMinutes -le 240){$state.SignOut='ForceInactivityNotVerified';return}
+        $approvedKey=Get-SessionKey $target
+        # Verify identity and inactivity again immediately before logoff.
+        $fresh=Get-MaintenanceSessionAssessment;$current=@($fresh.Sessions)
+        if($fresh.Conflicts.Count -or $current.Count -ne 1 -or (Get-SessionKey $current[0]) -ne $approvedKey){$state.SignOut='SessionChanged';return}
+        $s=$current[0]
+        if(-not $s.Confirmed -or $s.AwayMinutes -le 240 -or $s.State -ne $target.State -or $s.LockFlag -ne $target.LockFlag -or $s.ConnectFileTime -ne $target.ConnectFileTime -or $s.DisconnectFileTime -ne $target.DisconnectFileTime -or $s.LastInputFileTime -ne $target.LastInputFileTime){$state.SignOut='ActivityChanged';return}
+        Write-RunLine ('Force signout: '+$target.User+' (verified >4h away).') WARN -CompactVisible
+        $output=& "$env:SystemRoot\System32\logoff.exe" "$($target.Id)" 2>&1
+        $code=$LASTEXITCODE
+        foreach($line in $output){Write-RunLine ([string]$line)}
+        if($code -ne 0){$state.SignOut='LogoffFailed';Add-RunError "logoff.exe returned $code.";return}
+        $state.SignOut='LogoffRequested';Start-Sleep -Seconds 5;return
+    }
     $defaultYes=[bool]$target.DefaultYes
     $state.SignOutDefaultYes=$defaultYes
     $choice=if($defaultYes){'(Y/n)'}else{'(y/N)'}
@@ -684,6 +707,20 @@ finally{if($owned -and $m){$m.ReleaseMutex()};if($m){$m.Dispose()}}
     Write-RunLine 'Reboot schedule is logged only; no user notification popup is sent.'
 }
 function Show-CombinedSummary {
+    if($compact){
+        if($state.Windows){
+            $w=$state.Windows
+            Write-RunLine ('Windows: {0} installed | {1} failed/skipped | {2} deferred | {3} unconfirmed' -f $w.Installed,$w.FailedOrSkipped,$w.PolicyDeferred,$w.NotAttemptedOrUnconfirmed) -CompactVisible
+            if($w.InstallBlockedReason){Write-RunLine ('Windows: '+$w.InstallBlockedReason) WARN -CompactVisible}
+        }else{Write-RunLine 'Windows: result unavailable' WARN -CompactVisible}
+        if($state.Office){Write-RunLine ('Office: {0} ({1} -> {2})' -f $state.Office.Status,$state.Office.BeforeBuild,$state.Office.AfterBuild) -CompactVisible}
+        elseif($RunMode -eq 'Feature'){Write-RunLine 'Office: skipped' -CompactVisible}
+        else{Write-RunLine 'Office: result unavailable' WARN -CompactVisible}
+        Write-RunLine ('Restart: {0} | Windows requires restart: {1}' -f $state.Reboot,$state.Windows.RebootRequired) -CompactVisible
+        if($state.Errors.Count){Write-RunLine ('Workflow issues: '+$state.Errors.Count) WARN -CompactVisible}
+        Write-RunLine ('Full log: '+$logPath) -CompactVisible
+        Write-RunLine ('JSON report: '+$jsonPath) -CompactVisible
+    }
     Write-RunLine ('='*66)
     Write-RunLine 'COMBINED UPDATE SUMMARY'
     if($state.Audit){
@@ -728,10 +765,12 @@ function Show-CombinedSummary {
         $o=$state.Office
         Write-RunLine ("Office: {0} | {1} -> {2} | target: {3} | verified: {4}" -f $o.Status,$o.BeforeBuild,$o.AfterBuild,$o.ExpectedBuild,$o.UpdateCompletionVerified)
         Write-RunLine ("Office detail: "+$o.Detail)
-    }elseif($state.UpdateApproved){Write-RunLine 'Office: result unavailable.' WARN}
+    }elseif($state.UpdateApproved -and $RunMode -ne 'Feature'){Write-RunLine 'Office: result unavailable.' WARN}
     Write-RunLine ("Windows mode: "+$state.WindowsMode)
     Write-RunLine ("Feature update approved: "+$state.FeatureUpdateApproved)
     Write-RunLine ("Deferral override approved: "+$state.DeferralOverride)
+    if($state.UpdateDisableRestoration){Write-RunLine ('Registry restoration: '+$state.UpdateDisableRestoration.Restored.Count+' restored; '+$state.UpdateDisableRestoration.Errors.Count+' issues')}
+    if($state.Windows.UpdateDisableRestoration){Write-RunLine ('Worker registry restoration: '+$state.Windows.UpdateDisableRestoration.Restored.Count+' restored; '+$state.Windows.UpdateDisableRestoration.Errors.Count+' issues')}
     Write-RunLine ("Signout: "+$state.SignOut)
     if($state.UpdateDisablePreAudit -and $state.UpdateDisablePreAudit.BackupDirectory){Write-RunLine ("WU registry backup (pre-audit): "+$state.UpdateDisablePreAudit.BackupDirectory)}
     if($state.Windows -and $state.Windows.UpdateDisablePreInstall.BackupDirectory){Write-RunLine ("WU registry backup (pre-install): "+$state.Windows.UpdateDisablePreInstall.BackupDirectory)}
@@ -762,22 +801,22 @@ try{
     $mutex=New-Object System.Threading.Mutex($false,'Global\WindowsUpdateScripts.CombinedPatching')
     try{$owned=$mutex.WaitOne(0)}catch [System.Threading.AbandonedMutexException]{$owned=$true}
     if(-not $owned){throw 'Another combined patch workflow or its reboot action is active.'}
-    Write-RunLine ("COMBINED UPDATE | {0} | {1:o}" -f $env:COMPUTERNAME,(Get-Date))
+    Write-RunLine ("COMBINED UPDATE | {0} | {1:o} | {2}" -f $env:COMPUTERNAME,(Get-Date),$RunMode) -CompactVisible
     Save-CombinedReport
     if(-not $ScanOnly){Set-MaintenanceACPower}
     Initialize-Dependencies
     . $script:dependencyPaths['Get-InteractiveSessionSnapshot.ps1']
-    try{Invoke-OptionalSignOut}
+    try{if($RunMode -in @('Fast','Feature')){$state.SignOut='PromptSuppressed'}else{Invoke-OptionalSignOut}}
     catch{$state.SignOut='SignOutError';Add-RunError ("Session assessment/signout failed: "+$_.Exception.Message)}
     . $script:dependencyPaths['Get-WindowsUpdatePolicy.ps1']
-    Write-RunLine 'AUDIT | Windows Update disabling settings'
-    $disable=Get-WindowsUpdateDisableSnapshot
+    Write-RunLine 'PREFLIGHT | Windows Update disabling settings'
+    $disable=Get-WindowsUpdateDisableSnapshot -OverrideTiming:($RunMode -eq 'Force')
     foreach($finding in $disable.Findings){Write-RunLine (Format-WindowsUpdateDisableFinding $finding) ALERT}
     foreach($err in $disable.Errors){Write-RunLine ('[WU DISABLED] Inspection incomplete: '+$err) ALERT}
     if(-not $disable.Findings.Count -and -not $disable.Errors.Count){Write-RunLine 'No known disabling settings detected.' OK}
     if($ScanOnly){$state.UpdateDisablePreAudit=[pscustomobject]@{Phase='AuditReadOnly';Before=$disable}}
     else{
-        $state.UpdateDisablePreAudit=Repair-WindowsUpdateDisableSettings -Snapshot $disable -LogDirectory $logDir -Phase 'PreAudit'
+        $state.UpdateDisablePreAudit=Repair-WindowsUpdateDisableSettings -Snapshot $disable -LogDirectory $logDir -Phase 'PreAudit' -OverrideTiming:($RunMode -eq 'Force')
         $fix=$state.UpdateDisablePreAudit
         if($fix.BackupDirectory){Write-RunLine ('Registry backup: '+$fix.BackupDirectory)}
         foreach($change in $fix.Changes){Write-RunLine $change OK}
@@ -786,17 +825,24 @@ try{
         foreach($finding in $fix.After.Findings){Write-RunLine (Format-WindowsUpdateDisableFinding $finding) ALERT}
     }
     Save-CombinedReport
-    Start-Worker 'Audit' $script:dependencyPaths['Get-MissingWindowsUpdates.ps1'] @{PassThru=$true}
-    Wait-Workers @('Audit')
-    if($results.ContainsKey('Audit')){$state.Audit=$results['Audit']}
+    if(-not $compact){
+        Start-Worker 'Audit' $script:dependencyPaths['Get-MissingWindowsUpdates.ps1'] @{PassThru=$true}
+        Wait-Workers @('Audit')
+        if($results.ContainsKey('Audit')){$state.Audit=$results['Audit']}
+    }else{Write-RunLine 'Separate audit skipped; Windows worker performs the required online scan.'}
     Save-CombinedReport
     if($ScanOnly){Write-RunLine 'Audit-only mode: no changes made.'}
-    elseif(Read-TimedChoice 'Do you want to do updates? (Y/n)' $true){
+    elseif($compact -or (Read-TimedChoice 'Do you want to do updates? (Y/n)' $true)){
         $state.UpdateApproved=$true
         # Cancel any prior task before starting maintenance, so closing the console at
         # the final question cannot leave an old automatic task behind.
         try{Clear-PriorWorkflowRestart;$priorTaskClear=$true}
         catch{$state.Reboot='PriorTaskRemovalUnverified';Add-RunError ("Could not verify removal of previous reboot task; no new reboot will be scheduled: "+$_.Exception.Message)}
+        if($compact){
+            $state.WindowsMode=if($RunMode -eq 'Feature'){'FeatureOnly'}else{'All'}
+            $state.FeatureUpdateApproved=($RunMode -eq 'Feature')
+            $state.DeferralOverride=($RunMode -eq 'Force')
+        }else{
         $state.WindowsMode=Read-WindowsMode
         if($state.WindowsMode -eq 'FeatureOnly'){
             $state.FeatureUpdateApproved=Read-TimedChoice 'Install Windows FEATURE UPDATE as a separate operation? (y/N)' $false 30 -RedWarning
@@ -806,18 +852,19 @@ try{
             }
         }
         if($state.WindowsMode -ne 'None'){Request-DeferralOverride}
+        }
         $engineMode=$state.WindowsMode
-        Write-RunLine ("Selected Windows mode: "+$state.WindowsMode+"; Office updates enabled.")
+        Write-RunLine ("Selected Windows mode: "+$state.WindowsMode+"; Office enabled: "+($RunMode -ne 'Feature'))
         Save-CombinedReport
         # Both workers launch before waiting. The Office worker cannot close apps and
         # the Windows worker cannot initiate a restart.
         $running=@()
-        try{
+        if($RunMode -ne 'Feature'){try{
             Start-Worker 'Office' $script:dependencyPaths['Install-OfficeUpdates.ps1'] @{NoForceAppShutdown=$true;TimeoutMinutes=$OfficeTimeoutMinutes;LogDirectory=$logDir}
             $running+='Office'
-        }catch{Add-RunError ("Office worker launch failed: "+$_.Exception.Message)}
+        }catch{Add-RunError ("Office worker launch failed: "+$_.Exception.Message)}}
         if($engineMode -ne 'None'){try{
-            Start-Worker 'Windows' $script:dependencyPaths['Invoke-WindowsUpdateEngine.ps1'] @{Mode=$engineMode;OverrideDeferrals=$state.DeferralOverride;LogDirectory=$logDir;NoRebootPrompt=$true;NoAutoReboot=$true;FeatureTitle=$FeatureTitle}
+            Start-Worker 'Windows' $script:dependencyPaths['Invoke-WindowsUpdateEngine.ps1'] @{Mode=$engineMode;OverrideDeferrals=$state.DeferralOverride;TemporarilyOverrideTiming=($RunMode -eq 'Force');LogDirectory=$logDir;NoRebootPrompt=$true;NoAutoReboot=$true;FeatureTitle=$FeatureTitle}
             $running+='Windows'
         }catch{Add-RunError ("Windows worker launch failed: "+$_.Exception.Message)}}
         if($running.Count){Wait-Workers $running}
@@ -854,6 +901,12 @@ try{
         }
     }
     try{
+        # Restore exact original update-block values after all workers have finished.
+        if(-not $ScanOnly -and $state.UpdateDisablePreAudit){
+            $state.UpdateDisableRestoration=Restore-WindowsUpdateDisableSettings -Repair $state.UpdateDisablePreAudit
+            foreach($item in $state.UpdateDisableRestoration.Restored){Write-RunLine ('Restored update setting: '+$item) OK}
+            foreach($err in $state.UpdateDisableRestoration.Errors){Add-RunError ('Registry restoration error: '+$err)}
+        }
         # Restore power even if audit, approval or servicing failed.
         try{Restore-MaintenancePower}
         catch{
@@ -866,10 +919,25 @@ try{
             try{Remove-Item -LiteralPath $script:stagingDirectory -Recurse -Force -ErrorAction Stop}
             catch{Add-RunError ("Dependency cleanup failed: "+$_.Exception.Message)}
         }
-        if($state.UpdateApproved -and $maintenanceFinalized -and -not $jobs.Count -and $priorTaskClear -and $state.PowerRestoration -in @('Restored','ExternalPlanPreserved','NotNeeded')){
-            if($NoScheduledReboot){
+        if($state.UpdateApproved -and $maintenanceFinalized -and -not $jobs.Count -and $priorTaskClear -and $state.PowerRestoration -in @('Restored','ExternalPlanPreserved','NotNeeded') -and -not $state.UpdateDisableRestoration.Errors -and -not $state.Windows.UpdateDisableRestoration.Errors){
+            if($RunMode -eq 'Force'){
+                try{
+                # No separate logoff for active users; a restart itself still ends sessions.
+                if(-not $state.Windows -or -not $state.Office){$state.Reboot='NotScheduledMaintenanceIncomplete';throw 'Force restart suppressed: worker result missing.'}
+                if($state.Windows.LogFailed -or $state.Windows.JsonFailed -or $state.Office.LogFailed -or $state.Office.JsonFailed){$state.Reboot='NotScheduledLoggingIncomplete';throw 'Force restart suppressed: worker logging incomplete.'}
+                if((Get-Service wuauserv -ErrorAction Stop).Status -eq 'Running'){
+                    $rebootSession=New-Object -ComObject Microsoft.Update.Session
+                    if($rebootSession.CreateUpdateInstaller().IsBusy){$state.Reboot='NotScheduledInstallerBusy';throw 'Force restart suppressed: WUA installer is busy.'}
+                }
+                $state.Reboot='AutomaticRestartRequested'
+                Write-RunLine 'Force restart requested after final reports; this will end signed-in sessions.' WARN
+                }catch{
+                    if($state.Reboot -eq 'NotScheduled'){$state.Reboot='NotScheduledAssessmentFailed'}
+                    Add-RunError ('Automatic restart suppressed: '+$_.Exception.Message)
+                }
+            }elseif($RunMode -in @('Fast','Feature') -or $NoScheduledReboot){
                 $state.Reboot='SuppressedBySwitch'
-                Write-RunLine 'Final reboot question suppressed by -NoScheduledReboot. No reboot scheduled.'
+                Write-RunLine 'Final reboot question suppressed. No reboot scheduled.'
             }else{
                 try{Set-RestartDecision}
                 catch{$state.Reboot='NotScheduledAssessmentFailed';Add-RunError ("Reboot assessment failed: "+$_.Exception.Message)}
@@ -881,7 +949,14 @@ try{
         # Persist completion before asking anything. If this checkpoint fails, do not schedule.
         Save-CombinedReport
         Show-CombinedSummary
-        if($state.Reboot -eq 'AwaitingAdministratorApproval'){
+        if($state.Reboot -eq 'AutomaticRestartRequested'){
+            # /t 0 without /f avoids explicitly forcing applications closed; Windows may veto.
+            try{
+                $output=& "$env:SystemRoot\System32\shutdown.exe" /r /t 0 /c 'Windows Update Force maintenance complete' 2>&1
+                $code=$LASTEXITCODE
+                if($code -ne 0){throw "shutdown.exe returned $code : $output"}
+            }catch{$state.Reboot='AutomaticRestartFailed';Add-RunError ('Automatic restart failed: '+$_.Exception.Message);Save-CombinedReport}
+        }elseif($state.Reboot -eq 'AwaitingAdministratorApproval'){
             try{Request-FinalRestartApproval}
             catch{$state.Reboot='ScheduleFailed';Add-RunError ("Reboot scheduling failed: "+$_.Exception.Message)}
             # Only reboot-decision reporting remains after the question.

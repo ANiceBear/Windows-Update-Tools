@@ -2,7 +2,7 @@
 
 Modular PowerShell tools for auditing and installing Windows and Microsoft Office Click-to-Run updates on Windows workstations.
 
-**Version 2.0.12.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
+**Version 2.0.13.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
 
 ## Quick start
 
@@ -48,7 +48,7 @@ Keep laptops plugged in during maintenance. Power policies, Modern Standby, firm
 | Get-MissingWindowsUpdates.ps1 | Read-only Windows and Office audit |
 | Install-OfficeUpdates.ps1 | Channel-aware Office Click-to-Run update and verification |
 | Invoke-WindowsUpdateEngine.ps1 | Shared Windows Update engine; All, Software, SoftwareAndDrivers, DriversOnly, FeatureOnly |
-| Get-WindowsUpdatePolicy.ps1 | Shared read-only policy and deferral guard |
+| Get-WindowsUpdatePolicy.ps1 | Shared policy guard and reversible blocker remediation |
 | Get-InteractiveSessionSnapshot.ps1 | Shared native interactive-session inventory |
 
 No duplicate Windows Update wrapper scripts are required.
@@ -116,4 +116,29 @@ All/SoftwareAndDrivers include software, drivers and firmware only; All is the d
 
 ## Update-disable registry remediation (v2.0.12)
 
-Normal combined runs check disabling settings before the audit scan and again at the Windows worker start, before creating a new WUA session. ScanOnly and standalone audit are read-only. Red console findings show path, value, data, reason and action; combined and worker JSON preserve inspection and remediation results. Each pass exports every affected parent key and saves OriginalValues.json before modifying any value, into WU-RegistryBackup-<run> under the configured log directory. Only matching DWORD disabling values (NoAutoUpdate, DisableWindowsUpdateAccess, SetDisableUXWUAccess, DisableUXWUAccess) are removed from allowlisted machine/legacy/local and GP-cache paths. Disabled wuauserv is changed to Manual, never deleted. Restart/start wuauserv only after changes; do not force-stop dependencies or restart a busy installer. If settings reappear after WUA scan/download, stop Windows installation and rerun for a fresh scan. MDM effective policy, invalid WSUS source, public endpoint restrictions and other disabled services are reported, not forcibly rewritten. No gpupdate, cache deletion, deferral/feature/driver policy changes, or automatic reboot is introduced. Removal is persistent (backups retained, not automatically restored); management may reapply policy, and native automatic updates/restarts may resume. Review governing policy with the endpoint owner.
+Normal combined runs check disabling settings before the audit scan and again at the Windows worker start, before creating a new WUA session. ScanOnly and standalone audit are read-only. Red console findings show path, value, data, reason and action; combined and worker JSON preserve inspection and remediation results. Each pass exports every affected parent key and saves OriginalValues.json before modifying any value, into WU-RegistryBackup-<run> under the configured log directory. Only matching DWORD disabling values (NoAutoUpdate, DisableWindowsUpdateAccess, SetDisableUXWUAccess, DisableUXWUAccess) are removed from allowlisted machine/legacy/local and GP-cache paths. Disabled wuauserv is changed to Manual, never deleted. Restart/start wuauserv only after changes; do not force-stop dependencies or restart a busy installer. If settings reappear after WUA scan/download, stop Windows installation and rerun for a fresh scan. MDM effective policy, invalid WSUS source, public endpoint restrictions and other disabled services are reported, not forcibly rewritten. No gpupdate, cache deletion, deferral/feature/driver policy changes, or automatic reboot is introduced. As of v2.0.13, these changes are restored in finalization; see current behavior below. Management may reapply policy, and native automatic updates/restarts may resume while the settings are cleared. Review governing policy with the endpoint owner.
+
+## Unattended modes (v2.0.13)
+
+The interactive default remains unchanged apart from temporary registry remediation. Run the following in the same elevated 64-bit Windows PowerShell 5.1 console or use the remote one-liner above with the same final argument.
+
+```powershell
+.\Install-CombinedUpdates.ps1 -RunMode Fast
+.\Install-CombinedUpdates.ps1 -RunMode Force
+.\Install-CombinedUpdates.ps1 -RunMode Feature
+```
+
+| Mode | Windows scope | Office | Separate signout | Restart |
+| --- | --- | --- | --- | --- |
+| Interactive (default) | Menu | Yes | Existing prompts | Existing approval prompt |
+| Fast | Option 5; honor timing and driver deferrals | Yes | Never | None requested |
+| Force | Option 5; override known timing deferrals and writable driver exclusion | Yes | Single verified non-executing session away >240 minutes only | Automatic immediate non-forced restart request after finalization |
+| Feature | OS feature updates only; honor feature timing/target policies | No | Never | None requested |
+
+All three unattended modes skip the separate audit and all input prompts. Windows still performs native applicability and readiness scans. They display update installation/result lines and a short summary with the full combined log and JSON paths; detailed worker logs, inventory, policy backups and power snapshots remain in the log directory. No worker forcibly closes Office apps. Force restart is requested even if no update was needed, provided both worker results and logging are available, no WUA installer is busy, and restoration/finalization succeeded. A restart inherently ends signed-in sessions, even if the user has not been idle for four hours; use Force only in an approved reboot window. Applications may veto the non-forced restart. A pending reboot or exclusive update can prevent additional updates in the same pass. Rerun as needed. Native Windows restart policies remain outside the controller's control.
+
+### Temporary registry remediation (all install modes)
+
+The existing blocker inspection and repair run before the separate audit (when used) and again before the engine scan. Allowlisted disabling values (including legacy NoWindowsUpdate/AUOptions) are removed temporarily, and known disabled Windows Update dependency services are temporarily set to Manual where permitted. Each pass exports affected parent keys and saves an OriginalValues.json manifest before mutation. An objectively invalid/missing WSUS endpoint with UseWUServer enabled permits temporary fallback by removing the disabling source flag and conflicting public endpoint restriction; valid managed update sources are preserved. Force additionally removes writable local quality/global pause and deferral values and driver exclusion before scanning. Feature and Fast leave intentional timing/target policies in place. MDM effective policy/provider state, valid WSUS selection, feature target/product, hidden updates, native safeguards and other source restrictions are not blindly reset. Managed policies can be reapplied or prevent offers; if a blocker reappears mid-scan/download, the engine safely stops instead of installing from a stale scan.
+
+The engine restores its changes in finalization; the controller restores its earlier changes after workers finish, including handled errors and declined installs. Original data/type and service startup settings are verified; newly changed external values are preserved and logged as restoration issues. Service running state is not forcibly stopped to avoid interrupting servicing. Restart is suppressed if restoration fails. OriginalValues.json, .reg exports, remediation and restoration reports are retained for recovery if the console is killed, power is lost or the system crashes. Review individual values before manual recovery rather than importing entire keys over newer policy. ScanOnly does not modify anything.
