@@ -2,7 +2,7 @@
 
 Modular PowerShell tools for auditing and installing Windows and Microsoft Office Click-to-Run updates on Windows workstations.
 
-**Version 2.0.14.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
+**Version 2.0.15.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
 
 ## Run options
 
@@ -24,9 +24,9 @@ All non-feature updates (option 5) and Office; honors deferrals; no signout or r
 $ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/Windows-Update-Tools/commits/main').sha; $base="https://raw.githubusercontent.com/ANiceBear/Windows-Update-Tools/$ref/"; & ([scriptblock]::Create((Invoke-RestMethod ($base+'Install-CombinedUpdates.ps1')))) -ScriptBaseUri $base -RunMode Fast
 ```
 
-### 3. Force – Unattended with reboot
+### 3. Force – Unattended with conditional reboot
 
-All non-feature updates and Office; overrides supported deferrals; signs out only a verified session away for more than four hours; automatically requests a non-forced restart after finalization.
+All non-feature updates and Office; overrides supported deferrals; signs out only a verified session away for more than four hours; automatically requests a non-forced restart after finalization only if Windows reports an update restart requirement or pending file rename operations.
 
 ```powershell
 $ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/Windows-Update-Tools/commits/main').sha; $base="https://raw.githubusercontent.com/ANiceBear/Windows-Update-Tools/$ref/"; & ([scriptblock]::Create((Invoke-RestMethod ($base+'Install-CombinedUpdates.ps1')))) -ScriptBaseUri $base -RunMode Force
@@ -54,7 +54,7 @@ $ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/Windows-Update-T
 | --- | --- | --- | --- | --- |
 | Interactive (default) | Menu | Yes | Existing prompts | Existing approval prompt |
 | Fast | Option 5; honor timing and driver deferrals | Yes | Never | None requested |
-| Force | Option 5; override known timing deferrals and writable driver exclusion | Yes | Single verified non-executing session away >240 minutes only | Automatic immediate non-forced restart request after finalization |
+| Force | Option 5; override known timing deferrals and writable driver exclusion | Yes | Single verified non-executing session away >240 minutes only | Automatic only for a verified update restart requirement or pending file rename |
 | Feature | OS feature updates only; honor feature timing/target policies | No | Never | None requested |
 | Audit only | Scan only; no installation | Scan only | Never | None requested |
 
@@ -170,7 +170,7 @@ Normal combined runs check disabling settings before the audit scan and again at
 
 ## Unattended mode behavior (v2.0.13)
 
-All three unattended modes skip the separate audit and all input prompts. Windows still performs native applicability and readiness scans. They display update installation/result lines and a short summary with the full combined log and JSON paths; detailed worker logs, inventory, policy backups and power snapshots remain in the log directory. No worker forcibly closes Office apps. Force restart is requested even if no update was needed, provided both worker results and logging are available, no WUA installer is busy, and restoration/finalization succeeded. A restart inherently ends signed-in sessions, even if the user has not been idle for four hours; use Force only in an approved reboot window. Applications may veto the non-forced restart. A pending reboot or exclusive update can prevent additional updates in the same pass. Rerun as needed. Native Windows restart policies remain outside the controller's control.
+All three unattended modes skip the separate audit and all input prompts. Windows still performs native applicability and readiness scans. They display update installation/result lines and a short summary with the full combined log and JSON paths; detailed worker logs, inventory, policy backups and power snapshots remain in the log directory. No worker forcibly closes Office apps. Force requests an immediate non-forced restart only if affirmative Windows Update/servicing restart evidence or nonempty PendingFileRenameOperations/PendingFileRenameOperations2 exists at finalization. It checks the Windows worker's native WUA restart result, current Windows Update Agent and installer readiness, Windows Update RebootRequired, CBS RebootPending, and Configuration Manager reboot-pending status (if installed). Pending file rename operations qualify even if no updates were installed in this run. Computer rename, domain join, CBS RebootInProgress, and UpdateExeVolatile alone are logged as advisories and do not trigger Force restart. If no qualifying evidence is found, no restart is requested; a failed check alone is never a reboot trigger. Both worker results and logs must be available, the WUA installer must not be busy, and restoration/finalization must succeed. A restart inherently ends signed-in sessions, even if the user has not been idle for four hours; use Force only in an approved reboot window. Applications may veto the non-forced restart. A pending reboot or exclusive update can prevent additional updates in the same pass. Rerun as needed. Native Windows restart policies remain outside the controller's control.
 
 ## Temporary registry remediation (all install modes)
 
@@ -182,4 +182,4 @@ The engine restores its changes in finalization; the controller restores its ear
 
 The shared engine treats WUA `CanRequestUserInput` metadata as an advisory for all otherwise eligible updates, including drivers and firmware. By default it attempts installation using `ForceQuiet=true` and `AllowSourcePrompts=false`; it never falls back to prompting. WUA may return an unsupported quiet-install action or another real error, and device disruption or native notifications can still occur. The explicit standalone `-AllowInteractive` switch retains its existing meaning. Policy, applicability, exclusive-update and reboot-boundary checks are unchanged.
 
-Reports distinguish failed/incomplete operations from skipped/not-started updates and not-attempted/unconfirmed updates. A batch-level exception is recorded as unconfirmed rather than inventing an individual result. Policy deferrals remain separately reported. `FailedOrSkipped` is retained as the sum for legacy consumers, and new `Failed` and `Skipped` fields are included in JSON and controller summaries. Driver diagnostics include UpdateID, revision, hardware ID (when available), interaction flag, reboot behavior and per-update results. Identical titles alone do not imply duplicate packages. PendingFileRenameOperations remains advisory and is not cleared. The interactive, Fast, Force and Feature modes and temporary blocker restoration introduced in v2.0.13 remain unchanged.
+Reports distinguish failed/incomplete operations from skipped/not-started updates and not-attempted/unconfirmed updates. A batch-level exception is recorded as unconfirmed rather than inventing an individual result. Policy deferrals remain separately reported. `FailedOrSkipped` is retained as the sum for legacy consumers, and new `Failed` and `Skipped` fields are included in JSON and controller summaries. Driver diagnostics include UpdateID, revision, hardware ID (when available), interaction flag, reboot behavior and per-update results. Identical titles alone do not imply duplicate packages. PendingFileRenameOperations remains advisory for Windows installation readiness and is not cleared. The interactive, Fast and Feature modes and temporary blocker restoration introduced in v2.0.13 remain unchanged; from v2.0.15 Force automatically restarts only for verified update restart evidence or pending file rename operations.

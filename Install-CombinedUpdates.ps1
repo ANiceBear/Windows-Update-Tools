@@ -32,6 +32,8 @@
     After workers, cleanup, summary and saved reports, the final console prompt defaults to No after 300 seconds.
     Approved update runs cancel any previous task of this workflow before starting; no response creates no task.
     Installed updates or an Office application restart alone do not justify a Windows reboot.
+    Force mode requests an immediate non-forced restart only for affirmative update restart evidence
+    or a nonempty PendingFileRenameOperations / PendingFileRenameOperations2 value.
     Recheck evidence and boot identity at task execution. No daytime catch-up or forced app closure.
     The scheduled action skips if WUA is busy or the combined workflow is still active.
     Group Policy, critical battery thresholds, firmware and Modern Standby may override power settings.
@@ -56,7 +58,7 @@
     Prefer a commit-pinned raw URL from a trusted repository. No authentication secrets are embedded.
     Do not combine with ScriptDirectory.
 .NOTES
-    Version 2.0.12. Test on a representative workstation before fleet deployment.
+    Version 2.0.15. Test on a representative workstation before fleet deployment.
 #>
 [CmdletBinding()]
 param(
@@ -80,7 +82,7 @@ $logPath=Join-Path $logDir "CombinedUpdates-$stamp.log"
 $jsonPath=Join-Path $logDir "CombinedUpdates-$stamp.json"
 $taskName='CombinedUpdates-EveningRestart'
 $state=[ordered]@{
-    Computer=$env:COMPUTERNAME; Version='2.0.14'; RunMode=$RunMode; StartedLocal=(Get-Date).ToString('o')
+    Computer=$env:COMPUTERNAME; Version='2.0.15'; RunMode=$RunMode; StartedLocal=(Get-Date).ToString('o')
     Audit=$null; UpdateApproved=$false; WindowsMode=$null; SignOut='NotRequested'; PowerChanges=@()
     DeferralOverride=$false; DeferralOverrideFirstApproved=$false; DeferralOverrideSecondApproved=$false
     SessionAssessment=$null; SignOutDefaultYes=$false; FeatureUpdateApproved=$false
@@ -581,6 +583,33 @@ function Get-RestartEvidence {
     }catch{$errors+=('Configuration Manager: '+$_.Exception.Message)}
     [pscustomobject]@{Reasons=@($reasons|Sort-Object -Unique);Errors=@($errors)}
 }
+# Force-specific restart evidence. Keep the interactive restart assessment unchanged.
+function Get-ForceRestartEvidence {
+    param($WindowsResult)
+    $evidence=Get-RestartEvidence
+    $triggerReasons=@(
+        'Windows Update registry RebootRequired',
+        'CBS RebootPending',
+        'PendingFileRenameOperations',
+        'PendingFileRenameOperations2',
+        'Windows Update Agent RebootRequired',
+        'Windows Update installer requires reboot before installation',
+        'Configuration Manager client reboot pending'
+    )
+    $reasons=@($evidence.Reasons|Where-Object {$_ -in $triggerReasons})
+    $advisories=@($evidence.Reasons|Where-Object {$_ -notin $triggerReasons})
+    # The worker's RebootRequired is set only from native WUA readiness,
+    # system information or actual installation results, not registry advisories.
+    $explicit=@($WindowsResult.UpdateInventory|Where-Object {$_.RebootRequired -eq $true})
+    $windowsRequested=($WindowsResult.RebootRequired -eq $true -or $explicit.Count -gt 0)
+    if($windowsRequested){$reasons+='Windows Update worker reported a native restart requirement'}
+    [pscustomobject]@{
+        Reasons=@($reasons|Sort-Object -Unique)
+        Errors=@($evidence.Errors)
+        AdvisoryOnly=@($advisories)
+        WindowsUpdateRequestedRestart=$windowsRequested
+    }
+}
 function Get-BootMarker {
     $boot=(Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
     if(-not $boot){throw 'LastBootUpTime unavailable.'}
@@ -724,7 +753,12 @@ function Show-CombinedSummary {
         if($state.Office){Write-RunLine ('Office: {0} ({1} -> {2})' -f $state.Office.Status,$state.Office.BeforeBuild,$state.Office.AfterBuild) -CompactVisible}
         elseif($RunMode -eq 'Feature'){Write-RunLine 'Office: skipped' -CompactVisible}
         else{Write-RunLine 'Office: result unavailable' WARN -CompactVisible}
-        Write-RunLine ('Restart: {0} | Windows requires restart: {1}' -f $state.Reboot,$state.Windows.RebootRequired) -CompactVisible
+        if($RunMode -eq 'Force'){
+            if($state.RebootEvidence.Count){Write-RunLine ('Restart reason: '+($state.RebootEvidence -join '; ')) WARN -CompactVisible}
+            Write-RunLine ('Restart: '+$state.Reboot) -CompactVisible
+        }else{
+            Write-RunLine ('Restart: {0} | Windows requires restart: {1}' -f $state.Reboot,$state.Windows.RebootRequired) -CompactVisible
+        }
         if($state.Errors.Count){Write-RunLine ('Workflow issues: '+$state.Errors.Count) WARN -CompactVisible}
         Write-RunLine ('Full log: '+$logPath) -CompactVisible
         Write-RunLine ('JSON report: '+$jsonPath) -CompactVisible
@@ -933,12 +967,27 @@ try{
                 # No separate logoff for active users; a restart itself still ends sessions.
                 if(-not $state.Windows -or -not $state.Office){$state.Reboot='NotScheduledMaintenanceIncomplete';throw 'Force restart suppressed: worker result missing.'}
                 if($state.Windows.LogFailed -or $state.Windows.JsonFailed -or $state.Office.LogFailed -or $state.Office.JsonFailed){$state.Reboot='NotScheduledLoggingIncomplete';throw 'Force restart suppressed: worker logging incomplete.'}
-                if((Get-Service wuauserv -ErrorAction Stop).Status -eq 'Running'){
-                    $rebootSession=New-Object -ComObject Microsoft.Update.Session
-                    if($rebootSession.CreateUpdateInstaller().IsBusy){$state.Reboot='NotScheduledInstallerBusy';throw 'Force restart suppressed: WUA installer is busy.'}
+                # Assess affirmative Microsoft update restart requirements and pending
+                # file renames after both workers and policy/power restoration finish.
+                $evidence=Get-ForceRestartEvidence -WindowsResult $state.Windows
+                $state.RebootEvidence=@($evidence.Reasons)
+                $state.RebootCheckErrors=@($evidence.Errors)
+                $state.WindowsUpdateRequestedRestart=[bool]$evidence.WindowsUpdateRequestedRestart
+                $state.RebootDecisionLocal=(Get-Date).ToString('o')
+                foreach($reason in $evidence.Reasons){Write-RunLine ('Force reboot evidence: '+$reason) WARN}
+                foreach($reason in $evidence.AdvisoryOnly){Write-RunLine ('Force reboot advisory only (not a trigger): '+$reason) WARN}
+                foreach($err in $evidence.Errors){Write-RunLine ('Force reboot check incomplete: '+$err) WARN}
+                if(-not $state.RebootEvidence.Count){
+                    $state.Reboot=if($state.RebootCheckErrors.Count){'NotScheduledNoVerifiedRequirement'}else{'NotRequired'}
+                    Write-RunLine 'No verified update restart requirement or pending file rename operation. No restart requested.' OK
+                }else{
+                    if((Get-Service wuauserv -ErrorAction Stop).Status -eq 'Running'){
+                        $rebootSession=New-Object -ComObject Microsoft.Update.Session
+                        if($rebootSession.CreateUpdateInstaller().IsBusy){$state.Reboot='NotScheduledInstallerBusy';throw 'Force restart suppressed: WUA installer is busy.'}
+                    }
+                    $state.Reboot='AutomaticRestartRequested'
+                    Write-RunLine 'Force restart required; requesting it after final reports. This will end signed-in sessions.' WARN
                 }
-                $state.Reboot='AutomaticRestartRequested'
-                Write-RunLine 'Force restart requested after final reports; this will end signed-in sessions.' WARN
                 }catch{
                     if($state.Reboot -eq 'NotScheduled'){$state.Reboot='NotScheduledAssessmentFailed'}
                     Add-RunError ('Automatic restart suppressed: '+$_.Exception.Message)
