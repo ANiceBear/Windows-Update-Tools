@@ -30,7 +30,7 @@
     If multiple feature upgrades are offered, use this to select exactly one.
 .PARAMETER AllowInteractive
     Explicit standalone opt-in to interactive installation and source prompts.
-    By default, all update types marked CanRequestUserInput are skipped to minimize user-visible UI.
+    CanRequestUserInput is advisory; otherwise eligible updates are attempted quietly by default.
     ForceQuiet=True and AllowSourcePrompts=False are used for unattended installation.
 .PARAMETER LogDirectory
     Text and JSON report directory. Defaults to C:\UpdateLogs.
@@ -72,6 +72,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $UpgradesGuid = '3689bdc8-b205-4af4-8d4a-a63924c5e9d5'
 $script:Failed = 0
+$script:Skipped = 0
 $script:Installed = 0
 $script:RebootRequired = $false
 $script:LogFile = $null
@@ -189,6 +190,27 @@ function Get-ConsoleRestartDecision {
     }
 }
 
+function Get-UpdateDiagnosticMetadata {
+    param($Update,[string]$Kind)
+    # Optional metadata must never prevent a patch from being selected or attempted.
+    $canPrompt=$null
+    $rebootBehavior=$null
+    $hardwareId=$null
+    try {
+        $value=$Update.InstallationBehavior.CanRequestUserInput
+        if($null -ne $value){$canPrompt=[bool]$value}
+    } catch { Write-Log ('Unable to read update interaction metadata: {0}' -f $_.Exception.Message) 'WARN' }
+    try {
+        $value=$Update.InstallationBehavior.RebootBehavior
+        if($null -ne $value){$rebootBehavior=[int]$value}
+    } catch { Write-Log ('Unable to read update reboot metadata: {0}' -f $_.Exception.Message) 'WARN' }
+    if($Kind -eq 'DriverFirmware'){
+        try { $hardwareId=[string]$Update.DriverHardwareID }
+        catch { Write-Log ('Unable to read driver hardware ID: {0}' -f $_.Exception.Message) 'WARN' }
+    }
+    [pscustomobject]@{CanRequestUserInput=$canPrompt;RebootBehavior=$rebootBehavior;DriverHardwareID=$hardwareId}
+}
+
 function Set-UpdateConsoleOutcome {
     param($Update,[string]$Outcome,$ResultCode=$null,$HResult=$null,$Reboot=$null)
     # Presentation/inventory enrichment only; never alter patch selection or
@@ -200,9 +222,12 @@ function Set-UpdateConsoleOutcome {
         if ($rows.Count -eq 1) {
             $row=$rows[0]
             $row.Outcome=$Outcome
-            if ($null -ne $ResultCode) {$row.ResultCode=[int]$ResultCode}
-            if ($null -ne $HResult) {$row.HResult=Format-HResult $HResult}
-            if ($null -ne $Reboot) {$row.RebootRequired=[bool]$Reboot}
+            $row.ResultCode=if ($null -ne $ResultCode) {[int]$ResultCode} else {$null}
+            $row.HResult=if ($null -ne $HResult) {Format-HResult $HResult} else {$null}
+            $row.RebootRequired=if ($null -ne $Reboot) {[bool]$Reboot} else {$null}
+            if($row.Kind -eq 'DriverFirmware'){
+                Write-Log ('DRIVER RESULT: {0}; UpdateID={1}; Revision={2}; HardwareID={3}; Outcome={4}; ResultCode={5}; HRESULT={6}; RebootRequired={7}' -f $row.Title,$id,$revision,$row.DriverHardwareID,$Outcome,$ResultCode,$(if($null -ne $HResult){Format-HResult $HResult}),$Reboot)
+            }
         }
     } catch {
         Write-Log ('Unable to enrich update outcome metadata: {0}' -f $_.Exception.Message) 'WARN'
@@ -232,14 +257,15 @@ function Show-PatchSummary {
     Write-ConsoleField 'Scan completed' (Format-ConsoleBoolean $scanCompleted) $(if ($scanCompleted) {'Green'} else {'Yellow'})
     $offered=if ($scanCompleted) {$script:UpdateInventory.Count} else {'Unknown (scan incomplete)'}
     $excluded=if ($scanCompleted) {@($script:UpdateInventory | Where-Object {-not $_.Selected}).Count} else {'Unknown (scan incomplete)'}
-    $unconfirmed=[Math]::Max(0,$selected.Count-$script:Installed-$script:Failed)
+    $unconfirmed=[Math]::Max(0,$selected.Count-$script:Installed-$script:Failed-$script:Skipped)
     Write-ConsoleField 'Updates offered' $offered
     Write-ConsoleField 'Selected for this mode' $selected.Count
     Write-ConsoleField 'Excluded by this mode or policy' $excluded
     $policyDeferred=@($script:UpdateInventory|Where-Object {$_.PolicyReason})
     Write-ConsoleField 'Policy deferred' $policyDeferred.Count $(if($policyDeferred.Count){'Yellow'}else{'Gray'})
     Write-ConsoleField 'Installed successfully' $script:Installed Green
-    Write-ConsoleField 'Failed / skipped' $script:Failed $(if ($script:Failed -gt 0) {'Red'} else {'Green'})
+    Write-ConsoleField 'Failed / incomplete' $script:Failed $(if ($script:Failed -gt 0) {'Red'} else {'Green'})
+    Write-ConsoleField 'Skipped / not started' $script:Skipped $(if ($script:Skipped -gt 0) {'Yellow'} else {'Gray'})
     Write-ConsoleField 'Not attempted / unconfirmed' $unconfirmed $(if ($unconfirmed -gt 0) {'Yellow'} else {'Gray'})
     if ($ScanOnly) {Write-Host '  Audit only: selected updates were not scheduled for installation.' -ForegroundColor Cyan}
     foreach ($u in $script:UpdateInventory) {
@@ -247,7 +273,7 @@ function Show-PatchSummary {
         if ($u.Selected -and $outcome -in @('Selected','Ready','Downloaded')) {
             if ($ScanOnly) {$outcome='Audit only / selected'} else {$outcome+=' / installation not confirmed'}
         }
-        $color=switch -Regex ($outcome) {'^Installed$' {'Green';break} '^Failed|^Skipped' {'Red';break} '^Excluded' {'Gray';break} default {'Yellow'}}
+        $color=switch -Regex ($outcome) {'^Installed$' {'Green';break} '^Failed' {'Red';break} '^Skipped' {'Yellow';break} '^Excluded' {'Gray';break} default {'Yellow'}}
         Write-Host ('    [{0}] [{1}] {2}' -f $outcome,$u.Kind,$u.Title) -ForegroundColor $color
         if($u.PolicyReason){
             $label=if($u.OverrideAvailable){'override available'}else{'not overridable'}
@@ -255,6 +281,7 @@ function Show-PatchSummary {
             continue
         }
         Write-Host ('      Update ID: {0} | Revision: {1}' -f $u.UpdateId,$u.RevisionNumber)
+        if($u.Kind -eq 'DriverFirmware') {Write-Host ('      Hardware ID: {0} | May request input: {1} | Reboot behavior: {2}' -f $u.DriverHardwareID,(Format-ConsoleBoolean $u.CanRequestUserInput),$u.RebootBehavior)}
         if ($null -ne $u.ResultCode) {Write-Host ('      WUA result: {0} ({1}) | HRESULT: {2}' -f (Get-ResultName $u.ResultCode),$u.ResultCode,$u.HResult)}
         elseif ($null -ne $u.HResult) {Write-Host ('      HRESULT: {0}' -f $u.HResult) -ForegroundColor Red}
         if ($null -ne $u.RebootRequired) {Write-Host ('      Update requires restart: {0}' -f (Format-ConsoleBoolean $u.RebootRequired))}
@@ -795,7 +822,7 @@ function Get-RebootOpportunity {
 }
 
 function Get-PatchStatusCode {
-    if ($script:RunError -or $script:Failed -gt 0 -or $script:LogFailed -or $script:JsonFailed) { return 1 }
+    if ($script:RunError -or $script:Failed -gt 0 -or $script:Skipped -gt 0 -or $script:LogFailed -or $script:JsonFailed) { return 1 }
     if ($script:RebootRequired) { return 3010 }
     return 0
 }
@@ -833,8 +860,10 @@ function New-PatchReport {
         Stage = $script:Stage
         Selected = $selected.Count
         Installed = $script:Installed
-        FailedOrSkipped = $script:Failed
-        NotAttemptedOrUnconfirmed = [Math]::Max(0,$selected.Count-$script:Installed-$script:Failed)
+        Failed = $script:Failed
+        Skipped = $script:Skipped
+        FailedOrSkipped = ($script:Failed+$script:Skipped) # Compatibility with older callers.
+        NotAttemptedOrUnconfirmed = [Math]::Max(0,$selected.Count-$script:Installed-$script:Failed-$script:Skipped)
         UpdateInventory = @($script:UpdateInventory.ToArray())
         PolicySnapshot = $script:PolicySnapshot
         UpdateDisablePreInstall = $script:UpdateDisablePreInstall
@@ -928,18 +957,15 @@ function Install-UpdateBatch {
             continue
         }
         try {
-            # Do not attempt a package that declares possible user interaction in quiet mode.
-            if (-not $AllowInteractive -and $update.InstallationBehavior.CanRequestUserInput) {
-                $script:Failed++
-                Set-UpdateConsoleOutcome -Update $update -Outcome 'Skipped: possible interactive UI'
-                Write-Log ('QUIET MODE SKIP [{0}]: update may request user input: {1}' -f $entry.Kind,$entry.Title) 'WARN'
-                continue
+            # WUA interaction metadata is advisory; ForceQuiet remains enabled and there is no interactive fallback.
+            if (-not $AllowInteractive -and $entry.CanRequestUserInput -ne $false) {
+                Write-Log ('QUIET MODE ADVISORY [{0}]: user interaction may be possible or unknown; attempting quiet installation: {1}' -f $entry.Kind,$entry.Title) 'WARN'
             }
             if (-not $update.EulaAccepted) { $update.AcceptEula() }
             if ($update.IsDownloaded) { [void]$ready.Add($update); Set-UpdateConsoleOutcome -Update $update -Outcome 'Ready' }
             else { [void]$toDownload.Add($update) }
         } catch {
-            $script:Failed++
+            $script:Skipped++
             Set-UpdateConsoleOutcome -Update $update -Outcome 'Skipped during preparation' -HResult $_.Exception.HResult
             Write-ErrorDetail -Record $_ -Context ('Preparing update: ' + $entry.Title)
         }
@@ -949,7 +975,14 @@ function Install-UpdateBatch {
         $downloader = $Session.CreateUpdateDownloader()
         $downloader.Updates = $toDownload
         Write-Log ('Downloading {0} update(s).' -f $toDownload.Count)
-        $downloadResult = $downloader.Download()
+        try { $downloadResult = $downloader.Download() }
+        catch {
+            $batchError=$_
+            for($i=0;$i -lt $toDownload.Count;$i++){
+                Set-UpdateConsoleOutcome -Update ($toDownload.Item($i)) -Outcome 'Unconfirmed: batch download call failed' -HResult $batchError.Exception.HResult
+            }
+            throw
+        }
         Write-Log ('Download result: {0} ({1}); HRESULT: {2}' -f (Get-ResultName $downloadResult.ResultCode), $downloadResult.ResultCode, (Format-HResult $downloadResult.HResult))
         if ([int]$downloadResult.ResultCode -ne 2) {
             $script:RunError = $true
@@ -963,6 +996,14 @@ function Install-UpdateBatch {
                 [void]$ready.Add($update)
                 Set-UpdateConsoleOutcome -Update $update -Outcome 'Downloaded' -ResultCode $result.ResultCode -HResult $result.HResult
                 Write-Log ('Downloaded: {0}' -f $update.Title)
+            } elseif ([int]$result.ResultCode -eq 0) {
+                $script:Skipped++
+                Set-UpdateConsoleOutcome -Update $update -Outcome 'Skipped: download not started' -ResultCode $result.ResultCode -HResult $result.HResult
+                Write-Log ('Download not started: {0}; HRESULT={1}' -f $update.Title,(Format-HResult $result.HResult)) 'WARN'
+            } elseif ([int]$result.ResultCode -eq 1) {
+                $script:RunError=$true
+                Set-UpdateConsoleOutcome -Update $update -Outcome 'Unconfirmed: download in progress' -ResultCode $result.ResultCode -HResult $result.HResult
+                Write-Log ('Download unconfirmed: {0}; HRESULT={1}' -f $update.Title,(Format-HResult $result.HResult)) 'WARN'
             } else {
                 $script:Failed++
                 Set-UpdateConsoleOutcome -Update $update -Outcome 'Failed / incomplete download' -ResultCode $result.ResultCode -HResult $result.HResult
@@ -1001,7 +1042,14 @@ function Install-UpdateBatch {
     $installer.ForceQuiet = -not [bool]$AllowInteractive
     for($i=0;$i -lt $ready.Count;$i++){Write-Log ('Installing update: {0}' -f $ready.Item($i).Title)}
     Write-Log ('Installing {0} update(s).' -f $ready.Count)
-    $installResult = $installer.Install()
+    try { $installResult = $installer.Install() }
+    catch {
+        $batchError=$_
+        for($i=0;$i -lt $ready.Count;$i++){
+            Set-UpdateConsoleOutcome -Update ($ready.Item($i)) -Outcome 'Unconfirmed: batch installation call failed' -HResult $batchError.Exception.HResult
+        }
+        throw
+    }
     $script:RebootRequired = $script:RebootRequired -or [bool]$installResult.RebootRequired
     Write-Log ('Installation result: {0} ({1}); HRESULT: {2}; reboot: {3}' -f (Get-ResultName $installResult.ResultCode), $installResult.ResultCode, (Format-HResult $installResult.HResult), $installResult.RebootRequired)
     if ([int]$installResult.ResultCode -ne 2) {
@@ -1017,6 +1065,14 @@ function Install-UpdateBatch {
             $script:Installed++
             Set-UpdateConsoleOutcome -Update $update -Outcome 'Installed' -ResultCode $result.ResultCode -HResult $result.HResult -Reboot $result.RebootRequired
             Write-Log ('Installed: {0}; reboot={1}' -f $update.Title, $result.RebootRequired)
+        } elseif ([int]$result.ResultCode -eq 0) {
+            $script:Skipped++
+            Set-UpdateConsoleOutcome -Update $update -Outcome 'Skipped: installation not started' -ResultCode $result.ResultCode -HResult $result.HResult -Reboot $result.RebootRequired
+            Write-Log ('Installation not started: {0}; HRESULT={1}' -f $update.Title,(Format-HResult $result.HResult)) 'WARN'
+        } elseif ([int]$result.ResultCode -eq 1) {
+            $script:RunError=$true
+            Set-UpdateConsoleOutcome -Update $update -Outcome 'Unconfirmed: installation in progress' -ResultCode $result.ResultCode -HResult $result.HResult -Reboot $result.RebootRequired
+            Write-Log ('Installation unconfirmed: {0}; HRESULT={1}' -f $update.Title,(Format-HResult $result.HResult)) 'WARN'
         } else {
             $script:Failed++
             Set-UpdateConsoleOutcome -Update $update -Outcome 'Failed / incomplete installation' -ResultCode $result.ResultCode -HResult $result.HResult -Reboot $result.RebootRequired
@@ -1132,11 +1188,16 @@ try {
         $policyReason=$null
         if($include){$policyReason=Get-EnginePolicyBlockReason -Update $update -Kind $kind -Policy $script:PolicySnapshot -Stage 'Selection'}
         if($policyReason){$include=$false}
-        $script:UpdateInventory.Add([pscustomobject]@{ Title=[string]$update.Title; Kind=$kind; Selected=[bool]$include; UpdateId=[string]$update.Identity.UpdateID; RevisionNumber=[int]$update.Identity.RevisionNumber; Outcome=$(if ($policyReason) {'Deferred by policy'} elseif ($include) {'Selected'} else {'Excluded'}); PolicyReason=$policyReason; OverrideAvailable=[bool]$script:PolicyOverrideAvailability[([string]$update.Identity.UpdateID)+'|'+([string]$update.Identity.RevisionNumber)]; ResultCode=$null; HResult=$null; RebootRequired=$null })
+        $metadata=Get-UpdateDiagnosticMetadata -Update $update -Kind $kind
+        if($kind -eq 'DriverFirmware'){
+            Write-Log ('DRIVER METADATA: {0}; UpdateID={1}; Revision={2}; HardwareID={3}; CanRequestUserInput={4}; RebootBehavior={5}' -f $update.Title,$update.Identity.UpdateID,$update.Identity.RevisionNumber,$metadata.DriverHardwareID,(Format-ConsoleBoolean $metadata.CanRequestUserInput),$metadata.RebootBehavior)
+        }
+        $script:UpdateInventory.Add([pscustomobject]@{ Title=[string]$update.Title; Kind=$kind; Selected=[bool]$include; UpdateId=[string]$update.Identity.UpdateID; RevisionNumber=[int]$update.Identity.RevisionNumber; DriverHardwareID=$metadata.DriverHardwareID; CanRequestUserInput=$metadata.CanRequestUserInput; RebootBehavior=$metadata.RebootBehavior; Outcome=$(if ($policyReason) {'Deferred by policy'} elseif ($include) {'Selected'} else {'Excluded'}); PolicyReason=$policyReason; OverrideAvailable=[bool]$script:PolicyOverrideAvailability[([string]$update.Identity.UpdateID)+'|'+([string]$update.Identity.RevisionNumber)]; ResultCode=$null; HResult=$null; RebootRequired=$null })
         if ($include) {
             $selected += [pscustomobject]@{
                 Update = $update; Title = [string]$update.Title; Kind = $kind
                 Exclusive = ([int]$update.InstallationBehavior.Impact -eq 2)
+                CanRequestUserInput = $metadata.CanRequestUserInput
             }
             Write-Log ('SELECT [{0}] {1}' -f $kind, $update.Title)
         } elseif($policyReason){
@@ -1193,7 +1254,7 @@ try {
     $script:RunError = $true
     Write-ErrorDetail -Record $_ -Context $script:Stage
 } finally {
-    if ($script:RunError -or $script:Failed -gt 0) {
+    if ($script:RunError -or $script:Failed -gt 0 -or $script:Skipped -gt 0) {
         Write-RecentUpdateEvents
     }
     # Refresh reboot status best-effort, including after an exception.
@@ -1211,21 +1272,21 @@ try {
         foreach($err in $script:UpdateDisableRestoration.Errors){$script:RunError=$true;Write-Log ('Registry restoration error: '+$err) 'ERROR'}
     }
     Write-ConsoleSection '4 | UPDATE PROCESSING RESULTS (BEFORE REBOOT DECISION)'
-    $remaining = [Math]::Max(0, $selected.Count - $script:Installed - $script:Failed)
+    $remaining = [Math]::Max(0, $selected.Count - $script:Installed - $script:Failed - $script:Skipped)
     if ($script:InstallBlockedReason) { Write-Log ('Installation readiness/blocker: {0}' -f $script:InstallBlockedReason) 'WARN' }
     if ($script:RebootAdvisory) {
         Write-Log ('Initial registry reboot indicators: {0}' -f ($script:PendingRebootIndicators -join '; ')) 'WARN'
         if (-not $script:RebootRequired) { Write-Log 'A restart may still be advisable for registry indicators; WUA did not confirm a required reboot.' 'WARN' }
     }
-    Write-Log ('SUMMARY ScanCompleted={0}; Selected={1}; Installed={2}; Failed/Skipped={3}; NotAttemptedOrUnconfirmed={4}; RebootRequired={5}' -f $scanCompleted, $selected.Count, $script:Installed, $script:Failed, $remaining, $script:RebootRequired)
+    Write-Log ('SUMMARY ScanCompleted={0}; Selected={1}; Installed={2}; Failed={3}; Skipped={4}; NotAttemptedOrUnconfirmed={5}; RebootRequired={6}' -f $scanCompleted, $selected.Count, $script:Installed, $script:Failed, $script:Skipped, $remaining, $script:RebootRequired)
     if ($script:RebootRequired) {
         Write-Log 'Restart required; no restart initiated. Rerun afterward to check remaining/newly applicable updates.' 'WARN'
     }
     if ($script:LogFile) { Write-Log ('Log file: {0}' -f $script:LogFile) }
     if ($script:LogFailed) { Write-Log 'Persistent logging failed or is incomplete; retain the console output.' 'WARN' }
-    $statusCode = if ($script:RunError -or $script:Failed -gt 0 -or $script:LogFailed) { 1 } elseif ($script:RebootRequired) { 3010 } else { 0 }
+    $statusCode = Get-PatchStatusCode
     switch ($statusCode) {
-        1    { Write-Log 'COMPLETED WITH ERRORS - review the error details above.' 'ERROR' }
+        1    { Write-Log 'COMPLETED WITH ERRORS OR INCOMPLETE UPDATES - review the details above.' 'ERROR' }
         3010 { Write-Log 'COMPLETED - restart required.' 'WARN' }
         0    { Write-Log 'COMPLETED SUCCESSFULLY.' }
     }
@@ -1266,5 +1327,5 @@ if ($PauseOnCompletion -and -not $ExitWithCode -and -not $script:RestartRequeste
     catch { Write-Log ('Pause unavailable: {0}' -f $_.Exception.Message) 'WARN' }
 }
 # Preserve existing structured output for callers; display summary above is host-only.
-$result | Select-Object -Property Computer,Mode,ScanOnly,ScanCompleted,Selected,Installed,FailedOrSkipped,NotAttemptedOrUnconfirmed,RebootRequired,RestartDecision,RestartRequested,StatusCode,JsonFile,JsonFailed,LogFile,LogFailed,InstallBlockedReason,UpdateInventory,PolicyDeferred,PolicySnapshot,DeferralOverride,DeferralOverrideReasons,UpdateDisablePreInstall,UpdateDisableRestoration
+$result | Select-Object -Property Computer,Mode,ScanOnly,ScanCompleted,Selected,Installed,Failed,Skipped,FailedOrSkipped,NotAttemptedOrUnconfirmed,RebootRequired,RestartDecision,RestartRequested,StatusCode,JsonFile,JsonFailed,LogFile,LogFailed,InstallBlockedReason,UpdateInventory,PolicyDeferred,PolicySnapshot,DeferralOverride,DeferralOverrideReasons,UpdateDisablePreInstall,UpdateDisableRestoration
 if ($ExitWithCode) { exit $statusCode }
