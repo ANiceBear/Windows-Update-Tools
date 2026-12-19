@@ -4,31 +4,81 @@ Modular PowerShell tools for auditing and installing Windows and Microsoft Offic
 
 **Version 2.0.13.** The scripts have not yet been validated on a live Windows workstation. Review and test them on a representative endpoint before production use. Run in elevated 64-bit Windows PowerShell 5.1, or as SYSTEM where appropriate.
 
-## Quick start
+## Run options
 
-Download or clone this repository and keep all six PowerShell files in the same directory. From an elevated Windows PowerShell console in that directory:
+Run these one-liners in elevated 64-bit Windows PowerShell 5.1 or as SYSTEM. Review the source before running; the commands resolve a single commit so the controller and its dependencies come from the same revision.
 
-```powershell
-.\Install-CombinedUpdates.ps1
-```
+### 1. Default – Interactive
 
-### Audit only (no installation, power changes or scheduled reboot)
-
-```powershell
-.\Install-CombinedUpdates.ps1 -ScanOnly
-```
-
-### Remote execution
-
-After reviewing and trusting the source, resolve the current commit once and retrieve the controller and its dependencies from that exact revision. Run the following in elevated Windows PowerShell:
+Audit, update selection, signout and reboot prompts.
 
 ```powershell
 $ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/Windows-Update-Tools/commits/main').sha; $base="https://raw.githubusercontent.com/ANiceBear/Windows-Update-Tools/$ref/"; & ([scriptblock]::Create((Invoke-RestMethod ($base+'Install-CombinedUpdates.ps1')))) -ScriptBaseUri $base
 ```
 
-For an audit-only remote run, append -ScanOnly to the command. For controlled production deployments, use an explicitly reviewed, fixed commit SHA instead of resolving the latest main branch. This command executes code with the caller's privileges; commit consistency does not authenticate or validate the safety of newly published code. Never run an unreviewed remote script as administrator. The controller downloads its five dependencies over HTTPS into a restricted local staging directory, checks their PowerShell syntax, and attempts to remove them after completion.
+### 2. Fast – Unattended
 
-## Workflow
+All non-feature updates (option 5) and Office; honors deferrals; no signout or reboot.
+
+```powershell
+$ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/Windows-Update-Tools/commits/main').sha; $base="https://raw.githubusercontent.com/ANiceBear/Windows-Update-Tools/$ref/"; & ([scriptblock]::Create((Invoke-RestMethod ($base+'Install-CombinedUpdates.ps1')))) -ScriptBaseUri $base -RunMode Fast
+```
+
+### 3. Force – Unattended with reboot
+
+All non-feature updates and Office; overrides supported deferrals; signs out only a verified session away for more than four hours; automatically requests a non-forced restart after finalization.
+
+```powershell
+$ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/Windows-Update-Tools/commits/main').sha; $base="https://raw.githubusercontent.com/ANiceBear/Windows-Update-Tools/$ref/"; & ([scriptblock]::Create((Invoke-RestMethod ($base+'Install-CombinedUpdates.ps1')))) -ScriptBaseUri $base -RunMode Force
+```
+
+### 4. Feature Update – Unattended
+
+Feature updates only; skips Office; honors feature timing/target policies; no signout or reboot.
+
+```powershell
+$ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/Windows-Update-Tools/commits/main').sha; $base="https://raw.githubusercontent.com/ANiceBear/Windows-Update-Tools/$ref/"; & ([scriptblock]::Create((Invoke-RestMethod ($base+'Install-CombinedUpdates.ps1')))) -ScriptBaseUri $base -RunMode Feature
+```
+
+### 5. Audit only – Read-only
+
+Reports missing Windows and Office updates without installing anything.
+
+```powershell
+$ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/Windows-Update-Tools/commits/main').sha; $base="https://raw.githubusercontent.com/ANiceBear/Windows-Update-Tools/$ref/"; & ([scriptblock]::Create((Invoke-RestMethod ($base+'Install-CombinedUpdates.ps1')))) -ScriptBaseUri $base -ScanOnly
+```
+
+### Mode comparison
+
+| Mode | Windows scope | Office | Separate signout | Restart |
+| --- | --- | --- | --- | --- |
+| Interactive (default) | Menu | Yes | Existing prompts | Existing approval prompt |
+| Fast | Option 5; honor timing and driver deferrals | Yes | Never | None requested |
+| Force | Option 5; override known timing deferrals and writable driver exclusion | Yes | Single verified non-executing session away >240 minutes only | Automatic immediate non-forced restart request after finalization |
+| Feature | OS feature updates only; honor feature timing/target policies | No | Never | None requested |
+| Audit only | Scan only; no installation | Scan only | Never | None requested |
+
+**Force warning:** A restart inherently ends signed-in sessions, regardless of their idle time. Use Force only in an approved maintenance window.
+
+### Local execution
+
+Download or clone the repository and keep all six PowerShell files together. Run from that directory:
+
+```powershell
+.\Install-CombinedUpdates.ps1
+.\Install-CombinedUpdates.ps1 -RunMode Fast
+.\Install-CombinedUpdates.ps1 -RunMode Force
+.\Install-CombinedUpdates.ps1 -RunMode Feature
+.\Install-CombinedUpdates.ps1 -ScanOnly
+```
+
+Default full logs and JSON reports: `C:\UpdateLogs`.
+
+### Remote execution notes
+
+For controlled production deployments, use an explicitly reviewed, fixed commit SHA instead of resolving the latest main branch. This command executes code with the caller's privileges; commit consistency does not authenticate or validate the safety of newly published code. Never run an unreviewed remote script as administrator. The controller downloads its five dependencies over HTTPS into a restricted local staging directory, checks their PowerShell syntax, and attempts to remove them after completion.
+
+## Interactive workflow
 
 1. Before auditing, snapshot all installed power plan settings, export the original active plan, and activate a temporary AC maintenance plan (except ScanOnly). Then assess signed-in sessions and, when eligible, offer signout before the Windows/Office audit.
 2. Prompt to install updates (Y/n). No valid response after 30 seconds approves updates, then proceeds to the selection menu.
@@ -118,26 +168,11 @@ All/SoftwareAndDrivers include software, drivers and firmware only; All is the d
 
 Normal combined runs check disabling settings before the audit scan and again at the Windows worker start, before creating a new WUA session. ScanOnly and standalone audit are read-only. Red console findings show path, value, data, reason and action; combined and worker JSON preserve inspection and remediation results. Each pass exports every affected parent key and saves OriginalValues.json before modifying any value, into WU-RegistryBackup-<run> under the configured log directory. Only matching DWORD disabling values (NoAutoUpdate, DisableWindowsUpdateAccess, SetDisableUXWUAccess, DisableUXWUAccess) are removed from allowlisted machine/legacy/local and GP-cache paths. Disabled wuauserv is changed to Manual, never deleted. Restart/start wuauserv only after changes; do not force-stop dependencies or restart a busy installer. If settings reappear after WUA scan/download, stop Windows installation and rerun for a fresh scan. MDM effective policy, invalid WSUS source, public endpoint restrictions and other disabled services are reported, not forcibly rewritten. No gpupdate, cache deletion, deferral/feature/driver policy changes, or automatic reboot is introduced. As of v2.0.13, these changes are restored in finalization; see current behavior below. Management may reapply policy, and native automatic updates/restarts may resume while the settings are cleared. Review governing policy with the endpoint owner.
 
-## Unattended modes (v2.0.13)
-
-The interactive default remains unchanged apart from temporary registry remediation. Run the following in the same elevated 64-bit Windows PowerShell 5.1 console or use the remote one-liner above with the same final argument.
-
-```powershell
-.\Install-CombinedUpdates.ps1 -RunMode Fast
-.\Install-CombinedUpdates.ps1 -RunMode Force
-.\Install-CombinedUpdates.ps1 -RunMode Feature
-```
-
-| Mode | Windows scope | Office | Separate signout | Restart |
-| --- | --- | --- | --- | --- |
-| Interactive (default) | Menu | Yes | Existing prompts | Existing approval prompt |
-| Fast | Option 5; honor timing and driver deferrals | Yes | Never | None requested |
-| Force | Option 5; override known timing deferrals and writable driver exclusion | Yes | Single verified non-executing session away >240 minutes only | Automatic immediate non-forced restart request after finalization |
-| Feature | OS feature updates only; honor feature timing/target policies | No | Never | None requested |
+## Unattended mode behavior (v2.0.13)
 
 All three unattended modes skip the separate audit and all input prompts. Windows still performs native applicability and readiness scans. They display update installation/result lines and a short summary with the full combined log and JSON paths; detailed worker logs, inventory, policy backups and power snapshots remain in the log directory. No worker forcibly closes Office apps. Force restart is requested even if no update was needed, provided both worker results and logging are available, no WUA installer is busy, and restoration/finalization succeeded. A restart inherently ends signed-in sessions, even if the user has not been idle for four hours; use Force only in an approved reboot window. Applications may veto the non-forced restart. A pending reboot or exclusive update can prevent additional updates in the same pass. Rerun as needed. Native Windows restart policies remain outside the controller's control.
 
-### Temporary registry remediation (all install modes)
+## Temporary registry remediation (all install modes)
 
 The existing blocker inspection and repair run before the separate audit (when used) and again before the engine scan. Allowlisted disabling values (including legacy NoWindowsUpdate/AUOptions) are removed temporarily, and known disabled Windows Update dependency services are temporarily set to Manual where permitted. Each pass exports affected parent keys and saves an OriginalValues.json manifest before mutation. An objectively invalid/missing WSUS endpoint with UseWUServer enabled permits temporary fallback by removing the disabling source flag and conflicting public endpoint restriction; valid managed update sources are preserved. Force additionally removes writable local quality/global pause and deferral values and driver exclusion before scanning. Feature and Fast leave intentional timing/target policies in place. MDM effective policy/provider state, valid WSUS selection, feature target/product, hidden updates, native safeguards and other source restrictions are not blindly reset. Managed policies can be reapplied or prevent offers; if a blocker reappears mid-scan/download, the engine safely stops instead of installing from a stale scan.
 
